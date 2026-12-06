@@ -76,14 +76,16 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     historyCentre = {},
   } = appState || {};
 
-  // Task Modal & Proof State
+  // Task Modal & Device Image Proof State (Never asks user for image URLs or Telegram links)
   const [selectedTask, setSelectedTask] = useState<any | null>(null);
   const [showTutorialPlayer, setShowTutorialPlayer] = useState(false);
   const [taskCategoryFilter, setTaskCategoryFilter] = useState<string>('ALL');
   const [watchCountdown, setWatchCountdown] = useState<number | null>(null);
   const [proofNotes, setProofNotes] = useState('');
-  const [proofPhotoUrl, setProofPhotoUrl] = useState(CASHVIBE_IMAGES.HOME_WELCOME_BANNER);
-  const [proofVideoUrl, setProofVideoUrl] = useState('https://r2.cashvibe.in/proofs/sample_screen_recording.mp4');
+  const [proofImageDataUrl, setProofImageDataUrl] = useState<string | null>(null);
+  const [proofImageName, setProofImageName] = useState<string>('');
+  const [proofImageMime, setProofImageMime] = useState<string>('');
+  const [proofImageSize, setProofImageSize] = useState<number>(0);
   const [submittingTask, setSubmittingTask] = useState(false);
 
   // Spin Wheel State
@@ -343,14 +345,102 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     }, 1000);
   };
 
-  const handleSubmitManualProof = async (task: any) => {
-    const reqMode = task.proof_requirement || 'PHOTO';
-    if ((reqMode === 'PHOTO' || reqMode === 'BOTH') && !proofPhotoUrl.trim()) {
-      showToast('Please provide a photo screenshot proof URL.', 'error');
+  const handleProofFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const allowedMimes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    if (!allowedMimes.includes(file.type.toLowerCase())) {
+      showToast('Unsupported format. Please select a JPEG, PNG, or WebP image file.', 'error');
+      e.target.value = '';
       return;
     }
-    if ((reqMode === 'VIDEO' || reqMode === 'BOTH') && !proofVideoUrl.trim()) {
-      showToast('Please provide a video proof URL.', 'error');
+
+    const maxBytes = 5 * 1024 * 1024; // 5 MB
+    if (file.size > maxBytes) {
+      showToast(
+        `Image is too large (${(file.size / (1024 * 1024)).toFixed(2)} MB). Maximum allowed size is 5.00 MB.`,
+        'error'
+      );
+      e.target.value = '';
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setProofImageDataUrl(reader.result);
+        setProofImageName(file.name);
+        setProofImageMime(file.type);
+        setProofImageSize(file.size);
+      }
+    };
+    reader.onerror = () => {
+      showToast('Could not read the selected image file from your device.', 'error');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const getTutorialVideoEmbedInfo = (rawUrl: string) => {
+    const clean = String(rawUrl || '').trim();
+    if (!clean) return { mode: 'NONE' as const, embedUrl: '', directUrl: '' };
+
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { mode: 'EXTERNAL_ONLY' as const, embedUrl: '', directUrl: clean };
+      }
+
+      const host = parsed.hostname.toLowerCase();
+      // YouTube watch / short / youtu.be support
+      if (host.includes('youtube.com')) {
+        if (parsed.pathname.startsWith('/embed/')) {
+          return { mode: 'IFRAME' as const, embedUrl: clean, directUrl: clean };
+        }
+        const vId = parsed.searchParams.get('v') || parsed.pathname.split('/shorts/')[1]?.split('/')[0];
+        if (vId && /^[a-zA-Z0-9_-]{6,20}$/.test(vId)) {
+          return {
+            mode: 'IFRAME' as const,
+            embedUrl: `https://www.youtube.com/embed/${vId}`,
+            directUrl: clean,
+          };
+        }
+      }
+      if (host === 'youtu.be') {
+        const vId = parsed.pathname.replace(/^\/+/, '').split('/')[0];
+        if (vId && /^[a-zA-Z0-9_-]{6,20}$/.test(vId)) {
+          return {
+            mode: 'IFRAME' as const,
+            embedUrl: `https://www.youtube.com/embed/${vId}`,
+            directUrl: clean,
+          };
+        }
+      }
+      // Vimeo support
+      if (host.includes('vimeo.com')) {
+        const vimeoMatch = parsed.pathname.match(/\/(\d+)/);
+        if (vimeoMatch?.[1]) {
+          return {
+            mode: 'IFRAME' as const,
+            embedUrl: `https://player.vimeo.com/video/${vimeoMatch[1]}`,
+            directUrl: clean,
+          };
+        }
+      }
+      // Direct HTML5 video file (.mp4, .webm, .ogg)
+      if (/\.(mp4|webm|ogg)(\?.*)?$/i.test(parsed.pathname)) {
+        return { mode: 'VIDEO_TAG' as const, embedUrl: clean, directUrl: clean };
+      }
+    } catch {
+      // Fallback to external button
+    }
+
+    return { mode: 'EXTERNAL_ONLY' as const, embedUrl: '', directUrl: clean };
+  };
+
+  const handleSubmitManualProof = async (task: any) => {
+    if (!proofImageDataUrl) {
+      showToast('Please select a screenshot image from your device to submit proof.', 'error');
       return;
     }
 
@@ -361,9 +451,9 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
         headers: apiHeaders,
         body: JSON.stringify({
           userNotes: proofNotes || `Completed all steps for ${task.title}.`,
-          screenshotProofUrls:
-            reqMode === 'PHOTO' || reqMode === 'BOTH' ? [proofPhotoUrl.trim()] : [],
-          videoProofUrl: reqMode === 'VIDEO' || reqMode === 'BOTH' ? proofVideoUrl.trim() : null,
+          imageDataUrl: proofImageDataUrl,
+          imageMimeType: proofImageMime || 'image/jpeg',
+          imageFileName: proofImageName || 'proof.jpg',
         }),
       });
       const data = await res.json();
@@ -371,6 +461,10 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
         showToast(data.message, 'success');
         setSelectedTask(null);
         setProofNotes('');
+        setProofImageDataUrl(null);
+        setProofImageName('');
+        setProofImageMime('');
+        setProofImageSize(0);
         await onRefresh();
       } else {
         showToast(data.error?.message || 'Failed to submit proof', 'error');
@@ -1730,50 +1824,94 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
             )}
 
             {/* OPTIONAL TUTORIAL VIDEO BUTTON (Shown ONLY when tutorial_video_url exists) */}
-            {Boolean(selectedTask.tutorial_video_url && String(selectedTask.tutorial_video_url).trim()) && (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800">
-                  <div className="flex items-center gap-2">
-                    <Video className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-                    <div>
-                      <div className="font-display font-bold text-xs text-rose-950 dark:text-rose-200">
-                        Step-by-Step Video Tutorial Available
-                      </div>
-                      <div className="text-[11px] text-rose-700 dark:text-rose-300">
-                        Watch the quick tutorial before starting the task steps.
+            {Boolean(selectedTask.tutorial_video_url && String(selectedTask.tutorial_video_url).trim()) && (() => {
+              const tutInfo = getTutorialVideoEmbedInfo(selectedTask.tutorial_video_url);
+              return (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800">
+                    <div className="flex items-center gap-2">
+                      <Video className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                      <div>
+                        <div className="font-display font-bold text-xs text-rose-950 dark:text-rose-200">
+                          Step-by-Step Video Tutorial Available
+                        </div>
+                        <div className="text-[11px] text-rose-700 dark:text-rose-300">
+                          Watch the tutorial inside CashVibe or open it externally.
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowTutorialPlayer((prev) => !prev)}
-                    className="px-3.5 py-2 rounded-xl bg-rose-600 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs hover:bg-rose-700 transition-colors cursor-pointer shrink-0"
-                  >
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                    {showTutorialPlayer ? 'Hide Tutorial' : 'Play Tutorial'}
-                  </button>
-                </div>
-
-                {showTutorialPlayer && (
-                  <div className="p-3.5 rounded-2xl bg-slate-950 text-white space-y-2 border border-slate-800">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-rose-300">Tutorial Video Guide</span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowTutorialPlayer((prev) => !prev)}
+                        className="px-3.5 py-2 rounded-xl bg-rose-600 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs hover:bg-rose-700 transition-colors cursor-pointer shrink-0"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        {showTutorialPlayer ? 'Hide Tutorial' : 'Play Tutorial'}
+                      </button>
                       <a
-                        href={selectedTask.tutorial_video_url}
+                        href={tutInfo.directUrl}
                         target="_blank"
                         rel="noreferrer"
-                        className="text-sky-300 hover:underline flex items-center gap-1"
+                        className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-bold text-xs flex items-center gap-1 shadow-2xs hover:bg-rose-100/60"
                       >
-                        Open in External Player <ExternalLink className="w-3 h-3" />
+                        Open Tutorial Video Externally
+                        <ExternalLink className="w-3 h-3" />
                       </a>
                     </div>
-                    <div className="text-[11px] text-slate-300 break-all font-mono">
-                      Source: {selectedTask.tutorial_video_url}
-                    </div>
                   </div>
-                )}
-              </div>
-            )}
+
+                  {showTutorialPlayer && (
+                    <div className="p-3.5 rounded-2xl bg-slate-950 text-white space-y-2.5 border border-slate-800">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-rose-300">Tutorial Video Guide</span>
+                        <a
+                          href={tutInfo.directUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-sky-300 hover:underline flex items-center gap-1 font-semibold"
+                        >
+                          Open Tutorial Video Externally <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+
+                      {tutInfo.mode === 'IFRAME' && tutInfo.embedUrl ? (
+                        <div className="w-full aspect-video rounded-xl overflow-hidden bg-black border border-slate-800">
+                          <iframe
+                            src={tutInfo.embedUrl}
+                            title={`${selectedTask.title} Tutorial`}
+                            className="w-full h-full"
+                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                            allowFullScreen
+                          />
+                        </div>
+                      ) : tutInfo.mode === 'VIDEO_TAG' && tutInfo.embedUrl ? (
+                        <div className="w-full rounded-xl overflow-hidden bg-black border border-slate-800">
+                          <video
+                            src={tutInfo.embedUrl}
+                            controls
+                            preload="metadata"
+                            className="w-full max-h-64"
+                          />
+                        </div>
+                      ) : (
+                        <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-300 flex items-center justify-between gap-2">
+                          <span>Direct embedding is not available for this video provider.</span>
+                          <a
+                            href={tutInfo.directUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-bold text-xs inline-flex items-center gap-1 shrink-0"
+                          >
+                            Open Tutorial Video Externally <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* ORDERED 1-TO-7 CUSTOM STEPS */}
             <div className="space-y-2.5">
@@ -1864,12 +2002,11 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
                   <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
                     Required Proof:{' '}
                     <span className="text-indigo-600 dark:text-indigo-400">
-                      {selectedTask.proof_requirement === 'BOTH'
-                        ? 'Both Photo Screenshot & Video Proof'
-                        : selectedTask.proof_requirement === 'VIDEO'
-                        ? 'Video Recording Proof'
-                        : 'Photo Screenshot Proof'}
+                      Upload Screenshot Image from Your Device
                     </span>
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-500">
+                    JPEG / PNG / WebP · Max 5 MB
                   </span>
                 </div>
 
@@ -1879,40 +2016,60 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
                   </div>
                 )}
 
-                {(selectedTask.proof_requirement === 'PHOTO' ||
-                  selectedTask.proof_requirement === 'BOTH' ||
-                  !selectedTask.proof_requirement) && (
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1">
-                      <ImageIcon className="w-3.5 h-3.5 text-emerald-500" />
-                      Photo Screenshot Proof URL (Required)
-                    </label>
+                <div className="space-y-2">
+                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                    Select Proof Screenshot Image from Device *
+                  </label>
+                  <label className="flex flex-col items-center justify-center gap-1.5 p-4 rounded-2xl border-2 border-dashed border-emerald-400/70 dark:border-emerald-700 bg-emerald-50/40 dark:bg-emerald-950/20 hover:bg-emerald-50/80 dark:hover:bg-emerald-950/40 transition-colors cursor-pointer text-center">
                     <input
-                      type="text"
-                      value={proofPhotoUrl}
-                      onChange={(e) => setProofPhotoUrl(e.target.value)}
-                      placeholder="Upload or paste screenshot image URL..."
-                      className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      onChange={handleProofFileSelect}
+                      className="hidden"
                     />
-                  </div>
-                )}
+                    <ImageIcon className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
+                    <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                      {proofImageName
+                        ? `Selected: ${proofImageName} (${(proofImageSize / 1024).toFixed(1)} KB)`
+                        : 'Tap to Choose Screenshot from Phone / Gallery'}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      No image links required — select your screenshot directly from your device.
+                    </div>
+                  </label>
 
-                {(selectedTask.proof_requirement === 'VIDEO' ||
-                  selectedTask.proof_requirement === 'BOTH') && (
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1">
-                      <Video className="w-3.5 h-3.5 text-rose-500" />
-                      Video Screen-Recording Proof URL (Required)
-                    </label>
-                    <input
-                      type="text"
-                      value={proofVideoUrl}
-                      onChange={(e) => setProofVideoUrl(e.target.value)}
-                      placeholder="Upload or paste screen recording video URL..."
-                      className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
-                    />
-                  </div>
-                )}
+                  {proofImageDataUrl && (
+                    <div className="p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <img
+                          src={proofImageDataUrl}
+                          alt="Selected Proof Preview"
+                          className="w-12 h-12 rounded-xl object-cover border border-slate-300 dark:border-slate-600 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate">
+                            {proofImageName}
+                          </div>
+                          <div className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
+                            {(proofImageSize / 1024).toFixed(1)} KB · Ready to Upload
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProofImageDataUrl(null);
+                          setProofImageName('');
+                          setProofImageMime('');
+                          setProofImageSize(0);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[11px] font-bold cursor-pointer shrink-0"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  )}
+                </div>
 
                 <textarea
                   value={proofNotes}
@@ -1924,12 +2081,12 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
 
                 <button
                   onClick={() => handleSubmitManualProof(selectedTask)}
-                  disabled={submittingTask || isRestrictedDuplicate}
+                  disabled={submittingTask || isRestrictedDuplicate || !proofImageDataUrl}
                   className="w-full py-3 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 text-white font-bold text-xs sm:text-sm shadow-md flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
                 >
                   <Upload className="w-4 h-4" />
                   {submittingTask
-                    ? 'Submitting Proof...'
+                    ? 'Uploading Proof to Verification System...'
                     : `Submit Proof for ${formatPaise(selectedTask.reward_paise)}`}
                 </button>
               </div>

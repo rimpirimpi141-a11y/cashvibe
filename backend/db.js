@@ -144,12 +144,63 @@ export function getDb() {
   const schemaSql = fs.readFileSync(path.resolve(process.cwd(), 'backend/schema.sql'), 'utf8');
   dbInstance.exec(schemaSql);
 
+  runMigration0010(dbInstance);
   seedCashVibeDatabase(dbInstance);
   runMigration0007(dbInstance);
   runMigration0008(dbInstance);
   runMigration0009(dbInstance);
+  runMigration0010(dbInstance);
 
   return dbInstance;
+}
+
+/**
+ * Migration 0010: Private Telegram Proof Storage Architecture
+ * - Safely adds telegram_chat_id, telegram_message_id, telegram_file_id,
+ *   telegram_message_link, proof_storage_status, proof_file_hash, and proof_stored_at
+ *   columns to task_submissions without resetting or deleting existing data.
+ * - Ensures zero binary image blobs are stored in D1.
+ */
+function runMigration0010(db) {
+  const safeAddColumn = (table, colDef) => {
+    const colName = colDef.split(/\s+/)[0];
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+    if (!cols.some((c) => c.name === colName)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${colDef}`);
+    }
+  };
+
+  safeAddColumn('task_submissions', 'telegram_chat_id TEXT');
+  safeAddColumn('task_submissions', 'telegram_message_id INTEGER');
+  safeAddColumn('task_submissions', 'telegram_file_id TEXT');
+  safeAddColumn('task_submissions', 'telegram_message_link TEXT');
+  safeAddColumn('task_submissions', "proof_storage_status TEXT NOT NULL DEFAULT 'STORED'");
+  safeAddColumn('task_submissions', 'proof_file_hash TEXT');
+  safeAddColumn('task_submissions', 'proof_stored_at INTEGER');
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_submissions_telegram_msg
+      ON task_submissions(telegram_chat_id, telegram_message_id)
+      WHERE telegram_message_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_submissions_proof_hash
+      ON task_submissions(proof_file_hash)
+      WHERE proof_file_hash IS NOT NULL;
+  `);
+
+  // Backfill any legacy seeded submission that lacks a Telegram private channel message link
+  const defaultProofChannelId = String(process.env.TELEGRAM_PROOF_CHANNEL_ID || '-1002481920311').trim();
+  const cleanChannelNum = defaultProofChannelId.replace(/^-100/, '').replace(/^-/, '');
+  db.prepare(`
+    UPDATE task_submissions
+    SET telegram_chat_id = COALESCE(telegram_chat_id, ?),
+        telegram_message_id = COALESCE(telegram_message_id, 101),
+        telegram_file_id = COALESCE(telegram_file_id, 'AgACAgUAAxkBAAIBZ2dCashVibeProofSeed101'),
+        telegram_message_link = COALESCE(telegram_message_link, ?),
+        proof_storage_status = COALESCE(proof_storage_status, 'STORED'),
+        proof_stored_at = COALESCE(proof_stored_at, submitted_at),
+        screenshot_proof_urls_json = '[]'
+    WHERE id = 'sub_seed_01' AND (telegram_message_link IS NULL OR telegram_message_link = '')
+  `).run(defaultProofChannelId, `https://t.me/c/${cleanChannelNum}/101`);
 }
 
 /**
@@ -1145,17 +1196,24 @@ function seedCashVibeDatabase(db) {
     ],
   });
 
+  const seedProofChannelId = String(process.env.TELEGRAM_PROOF_CHANNEL_ID || '-1002481920311').trim();
+  const seedCleanChannelNum = seedProofChannelId.replace(/^-100/, '').replace(/^-/, '');
+
   db.prepare(`
     INSERT INTO task_submissions (
       id, task_id, user_id, device_id, status, reward_paise_locked, user_notes,
       screenshot_proof_urls_json, screenshot_perceptual_hash, video_proof_url,
+      telegram_chat_id, telegram_message_id, telegram_file_id, telegram_message_link,
+      proof_storage_status, proof_file_hash, proof_stored_at,
       pending_ledger_tx_id, settlement_ledger_tx_id, reviewed_by_admin_id, rejection_reason,
       started_at, submitted_at, reviewed_at
-    ) VALUES (?, 'task_upi_02', 'usr_arjun_01', 'dev_primary_01', 'PENDING_APPROVAL', 3500, ?, ?, 'dhash_9f8e7d6c5b4a', NULL, ?, NULL, NULL, NULL, ?, ?, NULL)
+    ) VALUES (?, 'task_upi_02', 'usr_arjun_01', 'dev_primary_01', 'PENDING_APPROVAL', 3500, ?, '[]', 'dhash_9f8e7d6c5b4a', NULL, ?, 101, 'AgACAgUAAxkBAAIBZ2dCashVibeProofSeed101', ?, 'STORED', 'sha256_seed_proof_101', ?, ?, NULL, NULL, NULL, ?, ?, NULL)
   `).run(
     'sub_seed_01',
     'Completed ₹1 UPI Lite transfer to merchant QR. UTR: 633819204411.',
-    JSON.stringify(['/src/assets/images/cashvibe_home_welcome_banner_1796442006212.jpg']),
+    seedProofChannelId,
+    `https://t.me/c/${seedCleanChannelNum}/101`,
+    now - 3600000,
     pendingSubTx.transaction.id,
     now - 7200000,
     now - 3600000

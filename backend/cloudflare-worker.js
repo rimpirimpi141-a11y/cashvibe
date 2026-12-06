@@ -124,6 +124,38 @@ export default {
       }
 
       const update = await request.json();
+
+      // Automatically record private proof channel numeric chat_id (-100...) when bot is added as admin or receives a channel_post
+      const channelChat =
+        update.channel_post?.chat ||
+        (update.my_chat_member?.chat?.type === 'channel' ? update.my_chat_member.chat : null);
+      if (channelChat && String(channelChat.id).startsWith('-100') && env.D1_DB) {
+        const cfgRow = await env.D1_DB.prepare(
+          "SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_config'"
+        ).first();
+        const currentCfg = cfgRow ? JSON.parse(cfgRow.setting_value_json) : {};
+        const nextCfg = {
+          ...currentCfg,
+          discoveredProofChannelId: String(channelChat.id),
+          discoveredProofChannelTitle: channelChat.title || 'Private Proof Storage Channel',
+          telegramProofChannelId: currentCfg.telegramProofChannelId || String(channelChat.id),
+        };
+        await env.D1_DB.prepare(
+          "UPDATE system_settings SET setting_value_json = ?, updated_at = ? WHERE setting_key = 'platform_config'"
+        )
+          .bind(JSON.stringify(nextCfg), Date.now())
+          .run();
+
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            channelDiscovered: true,
+            telegramProofChannelId: String(channelChat.id),
+          }),
+          { headers: { 'content-type': 'application/json', ...corsHeaders } }
+        );
+      }
+
       const from = update.message?.from || update.callback_query?.from;
       const chatId = update.message?.chat?.id || update.callback_query?.message?.chat?.id;
       const text = update.message?.text || update.callback_query?.data || '/start';
@@ -180,6 +212,11 @@ export default {
           databaseId: '0692fa7a-b07a-427f-abee-8e4425e559ed',
           connected: Boolean(env?.D1_DB),
         },
+        proofStorageArchitecture: {
+          provider: 'TELEGRAM_PRIVATE_CHANNEL',
+          channelConfigured: Boolean(env?.TELEGRAM_PROOF_CHANNEL_ID),
+          botTokenConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
+        },
         officialLinks: {
           botUsername: env?.TELEGRAM_BOT_USERNAME || 'CashVibeofficialbot',
           officialBotUrl: 'https://t.me/CashVibeofficialbot',
@@ -188,7 +225,7 @@ export default {
         },
         bindingsConfigured: {
           d1Database: Boolean(env?.D1_DB),
-          r2Bucket: Boolean(env?.R2_PROOFS_BUCKET),
+          telegramProofChannel: Boolean(env?.TELEGRAM_PROOF_CHANNEL_ID),
           queues: Boolean(env?.BROADCAST_QUEUE),
         },
       }),

@@ -366,6 +366,36 @@ apiRouter.post('/bot/webhook', (req, res) => {
 
   const db = getDb();
   const update = req.body || {};
+
+  // Automatically discover the numeric chat_id (-100...) when the bot is added as admin to the private proof channel
+  // or when a channel_post is published inside the private proof channel (https://t.me/+X8UMeAAey_xjOTll).
+  const channelChat =
+    update.channel_post?.chat ||
+    (update.my_chat_member?.chat?.type === 'channel' ? update.my_chat_member.chat : null);
+  if (channelChat && String(channelChat.id).startsWith('-100')) {
+    const currentConfig = getPlatformConfig(db);
+    const updatedConfig = {
+      ...currentConfig,
+      discoveredProofChannelId: String(channelChat.id),
+      discoveredProofChannelTitle: channelChat.title || 'Private Proof Storage Channel',
+      telegramProofChannelId: currentConfig.telegramProofChannelId || String(channelChat.id),
+    };
+    db.prepare(`
+      UPDATE system_settings
+      SET setting_value_json = ?,
+          updated_at = ?
+      WHERE setting_key = 'platform_config'
+    `).run(JSON.stringify(updatedConfig), Date.now());
+
+    return res.json({
+      ok: true,
+      handled: true,
+      channelDiscovered: true,
+      telegramProofChannelId: String(channelChat.id),
+      channelTitle: channelChat.title || 'Private Proof Storage Channel',
+    });
+  }
+
   const from = update.message?.from || update.callback_query?.from;
   const commandText = update.message?.text;
   const callbackData = update.callback_query?.data;
@@ -423,11 +453,11 @@ apiRouter.get('/app/state', (req, res) => {
       remaining_budget_paise: remainingBudgetPaise,
       my_submission: mySub
         ? {
+            id: mySub.id,
             status: mySub.status,
+            proof_storage_status: mySub.proof_storage_status || 'STORED',
             reward_paise_locked: mySub.reward_paise_locked,
             user_notes: mySub.user_notes,
-            screenshot_proof_urls: JSON.parse(mySub.screenshot_proof_urls_json || '[]'),
-            video_proof_url: mySub.video_proof_url,
             rejection_reason: mySub.rejection_reason,
             submitted_at: mySub.submitted_at,
             reviewed_at: mySub.reviewed_at,
@@ -1164,8 +1194,222 @@ apiRouter.post('/tasks/:taskId/verify-auto', (req, res) => {
   });
 });
 
-// Submit Manual Photo / Video / Both Proof
-apiRouter.post('/tasks/:taskId/submit-proof', (req, res) => {
+// ============================================================================
+// PRIVATE TELEGRAM PROOF STORAGE HELPERS (t.me/c/<channel_id>/<message_id>)
+// ============================================================================
+
+const ALLOWED_PROOF_IMAGE_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+const MAX_PROOF_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB strict limit
+
+export function buildTelegramPrivateMessageLink(chatId, messageId) {
+  const rawChat = String(chatId || '').trim();
+  const msgNum = Number(messageId);
+  if (!rawChat || !Number.isInteger(msgNum) || msgNum <= 0) {
+    return null;
+  }
+  // Telegram private channel/supergroup IDs start with -100 (e.g. -1002481920311 -> 2481920311)
+  const cleanChannelId = rawChat.replace(/^-100/, '').replace(/^-/, '');
+  if (!/^\d+$/.test(cleanChannelId)) {
+    return null;
+  }
+  return `https://t.me/c/${cleanChannelId}/${msgNum}`;
+}
+
+function parseAndValidateUploadedProofImage({ imageDataUrl, imageBase64, imageMimeType, imageFileName }) {
+  const rawInput = String(imageDataUrl || imageBase64 || '').trim();
+  if (!rawInput) {
+    throw new Error('Please select an image file (JPEG, PNG, or WebP) from your device to submit proof.');
+  }
+
+  let declaredMime = String(imageMimeType || '').trim().toLowerCase();
+  let base64Payload = rawInput;
+
+  const dataUrlMatch = rawInput.match(/^data:([a-zA-Z0-9.+/-]+);base64,([\s\S]+)$/);
+  if (dataUrlMatch) {
+    declaredMime = dataUrlMatch[1].toLowerCase();
+    base64Payload = dataUrlMatch[2];
+  }
+
+  if (declaredMime === 'image/jpg') {
+    declaredMime = 'image/jpeg';
+  }
+
+  if (declaredMime && !ALLOWED_PROOF_IMAGE_MIMES.has(declaredMime)) {
+    throw new Error('Unsupported file format. Only JPEG, PNG, and WebP images are allowed.');
+  }
+
+  const cleanBase64 = base64Payload.replace(/\s+/g, '');
+  if (!cleanBase64 || !/^[A-Za-z0-9+/=]+$/.test(cleanBase64)) {
+    throw new Error('Invalid image encoding. Please select a valid image file from your device.');
+  }
+
+  const buffer = Buffer.from(cleanBase64, 'base64');
+  if (!buffer || buffer.length < 16) {
+    throw new Error('Uploaded image file is empty or corrupted.');
+  }
+
+  if (buffer.length > MAX_PROOF_IMAGE_BYTES) {
+    throw new Error(`Image file size (${(buffer.length / (1024 * 1024)).toFixed(2)} MB) exceeds the 5.00 MB maximum limit.`);
+  }
+
+  // Verify binary magic bytes to reject non-image files disguised as images
+  const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const isPng =
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a;
+  const isWebp =
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+
+  if (!isJpeg && !isPng && !isWebp) {
+    throw new Error('Invalid image file signature. Only genuine JPEG, PNG, or WebP images are accepted.');
+  }
+
+  const verifiedMime = isJpeg ? 'image/jpeg' : isPng ? 'image/png' : 'image/webp';
+  const ext = isJpeg ? 'jpg' : isPng ? 'png' : 'webp';
+  const safeFileName =
+    String(imageFileName || `proof.${ext}`)
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 80) || `proof.${ext}`;
+
+  const proofFileHash = crypto.createHash('sha256').update(buffer).digest('hex');
+
+  return {
+    buffer,
+    mimeType: verifiedMime,
+    fileName: safeFileName,
+    byteSize: buffer.length,
+    proofFileHash,
+  };
+}
+
+function buildStructuredTelegramProofCaption({ submissionId, user, task, deviceId, userNotes, submittedAtMs }) {
+  const displayName = `${user.first_name || 'User'} ${user.last_name || ''}`.trim();
+  const usernameDisplay = user.username ? `@${user.username}` : 'N/A';
+  const submittedIso = new Date(submittedAtMs).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+  const rewardRupees = `₹${(Number(task.reward_paise || 0) / 100).toFixed(2)}`;
+  const cleanNotes = String(userNotes || 'Completed task steps').trim().slice(0, 280);
+
+  return [
+    '📸 CashVibe Task Proof Submission',
+    '━━━━━━━━━━━━━━━━━━━━━━',
+    `• Submission ID: ${submissionId}`,
+    `• User Telegram ID: ${user.telegram_id}`,
+    `• Username: ${usernameDisplay}`,
+    `• User Display Name: ${displayName}`,
+    `• Task ID: ${task.id}`,
+    `• Task Title: ${task.title}`,
+    `• Category: ${task.category}`,
+    `• Reward Amount: ${rewardRupees}`,
+    `• Device ID: ${deviceId}`,
+    `• Submitted At: ${submittedIso}`,
+    `• Notes: ${cleanNotes}`,
+  ].join('\n');
+}
+
+async function postProofImageToTelegramChannel({
+  db,
+  botToken,
+  channelChatId,
+  imageBuffer,
+  mimeType,
+  fileName,
+  caption,
+  simulateFailure = false,
+}) {
+  if (simulateFailure) {
+    throw new Error('Telegram Bot API error: Simulated proof channel upload failure.');
+  }
+
+  const cleanToken = String(botToken || '').trim();
+  const cleanChannelId = String(channelChatId || '').trim();
+
+  // When live TELEGRAM_BOT_TOKEN and TELEGRAM_PROOF_CHANNEL_ID are configured, call the real Telegram Bot API sendPhoto
+  if (cleanToken && cleanChannelId) {
+    const formData = new FormData();
+    formData.append('chat_id', cleanChannelId);
+    const blob = new Blob([imageBuffer], { type: mimeType });
+    formData.append('photo', blob, fileName);
+    formData.append('caption', caption);
+
+    const response = await fetch(`https://api.telegram.org/bot${cleanToken}/sendPhoto`, {
+      method: 'POST',
+      body: formData,
+    });
+
+    let tgJson = null;
+    try {
+      tgJson = await response.json();
+    } catch {
+      throw new Error(`Telegram Bot API returned non-JSON response (HTTP ${response.status}).`);
+    }
+
+    if (!response.ok || !tgJson?.ok || !tgJson?.result?.message_id) {
+      throw new Error(
+        `Telegram Bot API sendPhoto failed: ${tgJson?.description || `HTTP ${response.status}`}`
+      );
+    }
+
+    const returnedChatId = String(tgJson.result.chat?.id || cleanChannelId);
+    const returnedMessageId = Number(tgJson.result.message_id);
+    const photos = Array.isArray(tgJson.result.photo) ? tgJson.result.photo : [];
+    const returnedFileId =
+      photos.length > 0
+        ? photos[photos.length - 1].file_id
+        : tgJson.result.document?.file_id || `tg_file_${returnedMessageId}`;
+
+    const messageLink = buildTelegramPrivateMessageLink(returnedChatId, returnedMessageId);
+    if (!messageLink) {
+      throw new Error(
+        `Telegram returned an non-private or invalid numeric chat_id (${returnedChatId}); could not construct https://t.me/c/ link.`
+      );
+    }
+
+    return {
+      telegramChatId: returnedChatId,
+      telegramMessageId: returnedMessageId,
+      telegramFileId: returnedFileId,
+      telegramMessageLink: messageLink,
+      storageMode: 'LIVE_TELEGRAM_BOT_API',
+    };
+  }
+
+  // If running in strict production mode without TELEGRAM_BOT_TOKEN or TELEGRAM_PROOF_CHANNEL_ID, fail explicitly
+  const devPreviewAllowed =
+    process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEV_PREVIEW === 'true';
+  if (!devPreviewAllowed) {
+    throw new Error(
+      'Telegram proof storage credentials (TELEGRAM_BOT_TOKEN and TELEGRAM_PROOF_CHANNEL_ID) are not configured on the server.'
+    );
+  }
+
+  // Local AI Studio Development Preview Simulation (when live secrets are not set in the preview container)
+  const fallbackChannelId = cleanChannelId || '-1002481920311';
+  const maxMsgRow = db
+    .prepare('SELECT COALESCE(MAX(telegram_message_id), 101) AS maxId FROM task_submissions')
+    .get();
+  const nextMessageId = Number(maxMsgRow?.maxId || 101) + 1;
+  const simulatedFileId = `AgACAgUAAxkBAAIB_${crypto.randomBytes(8).toString('hex')}`;
+  const messageLink = buildTelegramPrivateMessageLink(fallbackChannelId, nextMessageId);
+
+  return {
+    telegramChatId: fallbackChannelId,
+    telegramMessageId: nextMessageId,
+    telegramFileId: simulatedFileId,
+    telegramMessageLink: messageLink,
+    storageMode: 'DEV_PREVIEW_SIMULATED',
+  };
+}
+
+// Submit Device Proof Image -> Automatically Posted by Bot to Private Telegram Storage Channel
+apiRouter.post('/tasks/:taskId/submit-proof', async (req, res) => {
   const db = getDb();
   const user = resolveMiniAppUser(req, db);
   if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
@@ -1181,19 +1425,42 @@ apiRouter.post('/tasks/:taskId/submit-proof', (req, res) => {
     return res.status(400).json({ ok: false, error: { code: 'TASK_EXPIRED', message: 'This task has expired.' } });
   }
 
-  if (task.current_completions >= task.max_user_completions || task.spent_budget_paise + task.reserved_budget_paise + task.reward_paise > task.total_budget_paise) {
-    return res.status(400).json({ ok: false, error: { code: 'TASK_BUDGET_EXHAUSTED', message: 'Task budget or participant limit reached.' } });
+  if (
+    task.current_completions >= task.max_user_completions ||
+    task.spent_budget_paise + task.reserved_budget_paise + task.reward_paise > task.total_budget_paise
+  ) {
+    return res.status(400).json({
+      ok: false,
+      error: { code: 'TASK_BUDGET_EXHAUSTED', message: 'Task budget or participant limit reached.' },
+    });
   }
 
-  const existingSub = db.prepare('SELECT * FROM task_submissions WHERE task_id = ? AND user_id = ?').get(task.id, user.id);
-  if (existingSub && ['PENDING_APPROVAL', 'APPROVED'].includes(existingSub.status)) {
-    return res.status(400).json({ ok: false, error: { code: 'ALREADY_SUBMITTED', message: 'You have already submitted proof for this task.' } });
+  const existingSub = db
+    .prepare('SELECT * FROM task_submissions WHERE task_id = ? AND user_id = ?')
+    .get(task.id, user.id);
+
+  // Prevent duplicate submissions if already stored and pending/approved
+  if (
+    existingSub &&
+    ['PENDING_APPROVAL', 'APPROVED'].includes(existingSub.status) &&
+    existingSub.proof_storage_status === 'STORED' &&
+    existingSub.telegram_message_id
+  ) {
+    return res.status(400).json({
+      ok: false,
+      error: {
+        code: 'ALREADY_SUBMITTED',
+        message: 'You have already submitted proof for this task.',
+      },
+    });
   }
 
   const deviceId = user.primary_device_id || 'dev_primary_01';
   const deviceClaims = db
-    .prepare("SELECT COUNT(*) as cnt FROM task_submissions WHERE task_id = ? AND device_id = ? AND status IN ('PENDING_APPROVAL', 'APPROVED')")
-    .get(task.id, deviceId).cnt;
+    .prepare(
+      "SELECT COUNT(*) as cnt FROM task_submissions WHERE task_id = ? AND device_id = ? AND user_id != ? AND status IN ('PENDING_APPROVAL', 'APPROVED')"
+    )
+    .get(task.id, deviceId, user.id).cnt;
 
   if (deviceClaims >= 1) {
     return res.status(403).json({
@@ -1205,29 +1472,118 @@ apiRouter.post('/tasks/:taskId/submit-proof', (req, res) => {
     });
   }
 
-  const { userNotes = '', screenshotProofUrls = [], videoProofUrl = '' } = req.body || {};
-  const cleanScreenshots = Array.isArray(screenshotProofUrls)
-    ? screenshotProofUrls.map((s) => String(s).trim()).filter(Boolean)
-    : [];
-  const cleanVideoUrl = String(videoProofUrl || '').trim();
+  const {
+    userNotes = '',
+    imageDataUrl = '',
+    imageBase64 = '',
+    imageMimeType = '',
+    imageFileName = '',
+    simulateTelegramFailure = false,
+  } = req.body || {};
 
-  // Validate against task.proof_requirement ('PHOTO', 'VIDEO', 'BOTH', 'NONE')
-  const proofReq = task.proof_requirement || 'PHOTO';
-  if ((proofReq === 'PHOTO' || proofReq === 'BOTH') && cleanScreenshots.length === 0) {
+  // 1. Validate the uploaded image format, signature, and size (max 5 MB)
+  let validatedImage;
+  try {
+    validatedImage = parseAndValidateUploadedProofImage({
+      imageDataUrl,
+      imageBase64,
+      imageMimeType,
+      imageFileName,
+    });
+  } catch (validationErr) {
     return res.status(400).json({
       ok: false,
-      error: { code: 'PHOTO_PROOF_REQUIRED', message: 'Please provide a screenshot photo proof to submit this task.' },
+      error: {
+        code: 'INVALID_PROOF_IMAGE',
+        message: validationErr.message,
+      },
     });
   }
-  if ((proofReq === 'VIDEO' || proofReq === 'BOTH') && !cleanVideoUrl) {
-    return res.status(400).json({
+
+  // Reuse existing submission ID on retry after a failed Telegram upload so retries never create duplicates
+  const subId = existingSub ? existingSub.id : `sub_${crypto.randomBytes(6).toString('hex')}`;
+  const cleanNotes = String(userNotes || `Completed all steps for ${task.title}.`).trim();
+  const perceptualHash = `sha256_${validatedImage.proofFileHash.slice(0, 16)}`;
+
+  // 2. Build the structured Telegram caption with all required CashVibe metadata
+  const caption = buildStructuredTelegramProofCaption({
+    submissionId: subId,
+    user,
+    task,
+    deviceId,
+    userNotes: cleanNotes,
+    submittedAtMs: now,
+  });
+
+  const config = getPlatformConfig(db);
+  const botToken = process.env.TELEGRAM_BOT_TOKEN || '';
+  const channelChatId =
+    process.env.TELEGRAM_PROOF_CHANNEL_ID ||
+    config.telegramProofChannelId ||
+    '';
+
+  // 3. Send proof image to the private Telegram storage channel before finalizing submission or crediting pending escrow
+  let tgStorageResult;
+  try {
+    tgStorageResult = await postProofImageToTelegramChannel({
+      db,
+      botToken,
+      channelChatId,
+      imageBuffer: validatedImage.buffer,
+      mimeType: validatedImage.mimeType,
+      fileName: validatedImage.fileName,
+      caption,
+      simulateFailure: Boolean(simulateTelegramFailure),
+    });
+  } catch (tgErr) {
+    // Record recoverable FAILED_TELEGRAM_UPLOAD state without posting ledger escrow or marking as PENDING_APPROVAL
+    db.prepare(`
+      INSERT OR REPLACE INTO task_submissions (
+        id, task_id, user_id, device_id, status, reward_paise_locked, user_notes,
+        screenshot_proof_urls_json, screenshot_perceptual_hash, video_proof_url,
+        telegram_chat_id, telegram_message_id, telegram_file_id, telegram_message_link,
+        proof_storage_status, proof_file_hash, proof_stored_at,
+        pending_ledger_tx_id, settlement_ledger_tx_id, started_at, submitted_at
+      ) VALUES (?, ?, ?, ?, 'STARTED', ?, ?, '[]', ?, NULL, NULL, NULL, NULL, NULL, 'FAILED_TELEGRAM_UPLOAD', ?, NULL, NULL, NULL, ?, ?)
+    `).run(
+      subId,
+      task.id,
+      user.id,
+      deviceId,
+      task.reward_paise,
+      cleanNotes,
+      perceptualHash,
+      validatedImage.proofFileHash,
+      existingSub?.started_at || now,
+      now
+    );
+
+    db.prepare(`
+      INSERT INTO error_logs (id, service_surface, severity, error_code, message, stack_trace, correlation_id, user_id, created_at)
+      VALUES (?, 'API_WORKER', 'ERROR', 'TELEGRAM_PROOF_STORAGE_FAILED', ?, NULL, ?, ?, ?)
+    `).run(
+      `err_${crypto.randomBytes(5).toString('hex')}`,
+      tgErr.message,
+      subId,
+      user.id,
+      now
+    );
+
+    return res.status(502).json({
       ok: false,
-      error: { code: 'VIDEO_PROOF_REQUIRED', message: 'Please provide a video proof to submit this task.' },
+      submissionId: subId,
+      retryable: true,
+      proofStorageStatus: 'FAILED_TELEGRAM_UPLOAD',
+      error: {
+        code: 'TELEGRAM_PROOF_STORAGE_FAILED',
+        message:
+          'We could not upload your proof image to the secure verification channel right now. Your submission was saved in a retryable state—please tap Submit Proof again.',
+        technicalDetail: tgErr.message,
+      },
     });
   }
 
-  const simulatedDHash = `dhash_${crypto.createHash('md5').update(`${user.id}:${task.id}:${cleanScreenshots[0] || cleanVideoUrl}:${userNotes}`).digest('hex').slice(0, 12)}`;
-
+  // 4. Telegram confirmed receipt! Now post the balanced double-entry pending escrow transaction & mark PENDING_APPROVAL
   let sourceDebitAccountId = 'sys_acct_reward_expense';
   if (task.advertiser_id) {
     const adv = db.prepare('SELECT escrow_account_id FROM advertisers WHERE id = ?').get(task.advertiser_id);
@@ -1235,7 +1591,6 @@ apiRouter.post('/tasks/:taskId/submit-proof', (req, res) => {
   }
 
   const wallet = ensureUserLedgerAccounts(db, user.id);
-  const subId = existingSub ? existingSub.id : `sub_${crypto.randomBytes(6).toString('hex')}`;
 
   const pendingTx = postDoubleEntryTransaction(db, {
     idempotencyKey: `task_pending_escrow:${task.id}:${user.id}`,
@@ -1255,36 +1610,46 @@ apiRouter.post('/tasks/:taskId/submit-proof', (req, res) => {
     INSERT OR REPLACE INTO task_submissions (
       id, task_id, user_id, device_id, status, reward_paise_locked, user_notes,
       screenshot_proof_urls_json, screenshot_perceptual_hash, video_proof_url,
+      telegram_chat_id, telegram_message_id, telegram_file_id, telegram_message_link,
+      proof_storage_status, proof_file_hash, proof_stored_at,
       pending_ledger_tx_id, settlement_ledger_tx_id, started_at, submitted_at
-    ) VALUES (?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+    ) VALUES (?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, '[]', ?, NULL, ?, ?, ?, ?, 'STORED', ?, ?, ?, NULL, ?, ?)
   `).run(
     subId,
     task.id,
     user.id,
     deviceId,
     task.reward_paise,
-    userNotes || 'Submitted task proof via CashVibe.',
-    JSON.stringify(cleanScreenshots),
-    simulatedDHash,
-    cleanVideoUrl || null,
-    pendingTx.transaction.id,
+    cleanNotes,
+    perceptualHash,
+    tgStorageResult.telegramChatId,
+    tgStorageResult.telegramMessageId,
+    tgStorageResult.telegramFileId,
+    tgStorageResult.telegramMessageLink,
+    validatedImage.proofFileHash,
     now,
+    pendingTx.transaction.id,
+    existingSub?.started_at || now,
     now
   );
 
-  db.prepare(`
-    UPDATE tasks
-    SET reserved_budget_paise = reserved_budget_paise + ?,
-        updated_at = ?
-    WHERE id = ?
-  `).run(task.reward_paise, now, task.id);
+  if (!existingSub || existingSub.status !== 'PENDING_APPROVAL') {
+    db.prepare(`
+      UPDATE tasks
+      SET reserved_budget_paise = reserved_budget_paise + ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(task.reward_paise, now, task.id);
+  }
 
   res.json({
     ok: true,
     submissionId: subId,
     pendingLedgerTxId: pendingTx.transaction.id,
     rewardPaise: task.reward_paise,
-    message: `Proof submitted! ₹${(task.reward_paise / 100).toFixed(2)} has been added to your Pending Balance while our team verifies your proof.`,
+    proofStorageStatus: 'STORED',
+    storageMode: tgStorageResult.storageMode,
+    message: `Proof image uploaded & submitted! ₹${(task.reward_paise / 100).toFixed(2)} has been added to your Pending Balance while our team verifies your proof.`,
   });
 });
 
@@ -2455,8 +2820,23 @@ function validateAndSanitizeTaskPayload(body) {
   const allowedStatuses = ['DRAFT', 'SCHEDULED', 'ACTIVE', 'PAUSED', 'BUDGET_EXHAUSTED', 'EXPIRED', 'COMPLETED', 'REJECTED'];
   const cleanStatus = allowedStatuses.includes(status) ? status : 'DRAFT';
 
-  const allowedProofReqs = ['PHOTO', 'VIDEO', 'BOTH', 'NONE'];
-  const cleanProofReq = allowedProofReqs.includes(proofRequirement) ? proofRequirement : 'PHOTO';
+  // Proof submissions use device image upload to the private Telegram storage channel (PHOTO) or auto-verify (NONE)
+  const cleanProofReq = proofRequirement === 'NONE' ? 'NONE' : 'PHOTO';
+
+  const rawTutorialUrl = String(tutorialVideoUrl || '').trim();
+  let validatedTutorialVideoUrl = null;
+  if (rawTutorialUrl) {
+    let parsedTutorialUrl;
+    try {
+      parsedTutorialUrl = new URL(rawTutorialUrl);
+    } catch {
+      throw new Error('Tutorial Video URL must be a valid http:// or https:// video link.');
+    }
+    if (parsedTutorialUrl.protocol !== 'http:' && parsedTutorialUrl.protocol !== 'https:') {
+      throw new Error('Tutorial Video URL must start with http:// or https://.');
+    }
+    validatedTutorialVideoUrl = parsedTutorialUrl.toString();
+  }
 
   return {
     title: String(title).trim(),
@@ -2475,7 +2855,7 @@ function validateAndSanitizeTaskPayload(body) {
     scheduledStartAt: Number(scheduledStartAt) || Date.now(),
     expiresAt: Number(expiresAt) || Date.now() + 86400000 * 30,
     status: cleanStatus,
-    tutorialVideoUrl: String(tutorialVideoUrl || '').trim() || null,
+    tutorialVideoUrl: validatedTutorialVideoUrl,
     telegramTargetChatId: String(telegramTargetChatId || '').trim() || null,
     externalUrl: String(externalUrl || '').trim(),
     cleanSteps,

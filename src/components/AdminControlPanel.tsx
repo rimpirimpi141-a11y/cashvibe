@@ -30,6 +30,8 @@ import {
   Edit3,
   Video,
   Search,
+  ExternalLink,
+  Send,
 } from 'lucide-react';
 import {
   CASHVIBE_IMAGES,
@@ -571,6 +573,20 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   };
 
   const handleSaveTask = async (overrideStatus?: string) => {
+    const cleanTutorialUrl = taskTutorialVideoUrl.trim();
+    if (cleanTutorialUrl) {
+      try {
+        const parsed = new URL(cleanTutorialUrl);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          showToast('Tutorial Video URL must start with http:// or https://', 'error');
+          return;
+        }
+      } catch {
+        showToast('Please enter a valid http:// or https:// Tutorial Video URL (or leave it empty).', 'error');
+        return;
+      }
+    }
+
     const finalStatus = overrideStatus || taskStatus;
     const rewardPaise = Math.round(Number(taskRewardRupees) * 100);
     const maxUserCompletions = Math.max(1, Number(taskMaxUsers));
@@ -586,9 +602,9 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       thumbnailUrl: taskThumbnailUrl,
       category: taskCategory,
       verificationType: taskVerification,
-      proofRequirement: taskProofRequirement,
+      proofRequirement: taskProofRequirement === 'NONE' ? 'NONE' : 'PHOTO',
       proofInstructions: taskProofInstructions,
-      tutorialVideoUrl: taskTutorialVideoUrl.trim() || null,
+      tutorialVideoUrl: cleanTutorialUrl || null,
       rewardPaise,
       totalBudgetPaise,
       maxUserCompletions,
@@ -1496,13 +1512,13 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                   <div>
                     <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1 flex items-center gap-1">
                       <Video className="w-3.5 h-3.5 text-rose-500" />
-                      Optional Tutorial Video URL (Leave empty to hide &ldquo;Play Tutorial&rdquo; button)
+                      Optional Tutorial Video URL (YouTube / Vimeo / Direct MP4 Link)
                     </label>
                     <input
-                      type="text"
+                      type="url"
                       value={taskTutorialVideoUrl}
                       onChange={(e) => setTaskTutorialVideoUrl(e.target.value)}
-                      placeholder="Optional: https://r2.cashvibe.in/tutorials/guide.mp4"
+                      placeholder="Optional: https://youtu.be/... or https://example.com/tutorial.mp4"
                       className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
                     />
                   </div>
@@ -1639,14 +1655,12 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                     Proof Submission Requirement
                   </label>
                   <select
-                    value={taskProofRequirement}
+                    value={taskProofRequirement === 'NONE' ? 'NONE' : 'PHOTO'}
                     onChange={(e) => setTaskProofRequirement(e.target.value as any)}
                     className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold"
                   >
-                    <option value="PHOTO">Photo Proof Only</option>
-                    <option value="VIDEO">Video Proof Only</option>
-                    <option value="BOTH">Both Photo & Video Proof</option>
-                    <option value="NONE">No Proof Required (Auto)</option>
+                    <option value="PHOTO">Device Image Upload (Private Telegram Storage)</option>
+                    <option value="NONE">No Proof Required (Auto Verification)</option>
                   </select>
                 </div>
               </div>
@@ -1894,41 +1908,105 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
           </div>
         )}
 
-        {/* SECTION 3: SUBMISSION PROOF REVIEW QUEUE */}
+        {/* SECTION 3: SUBMISSION PROOF REVIEW QUEUE (PRIVATE TELEGRAM PROOF STORAGE ARCHITECTURE) */}
         {activeSection === 'submissions' && (
           <div className="space-y-4">
+            <div className="p-4 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="space-y-0.5">
+                <div className="font-display font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <Send className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                  Private Telegram Proof Storage Queue
+                </div>
+                <div className="text-slate-600 dark:text-slate-300">
+                  User proof screenshots are posted automatically by the CashVibe Bot to the private Telegram storage channel. Click <strong>&ldquo;View Proof on Telegram&rdquo;</strong> to inspect the exact channel post, then Approve or Reject below.
+                </div>
+              </div>
+              {bundle?.platformConfig?.discoveredProofChannelId && (
+                <div className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-700 font-mono text-[11px]">
+                  Channel ID: <strong>{bundle.platformConfig.discoveredProofChannelId}</strong>
+                </div>
+              )}
+            </div>
+
             {(bundle?.submissions || []).map((sub: any) => (
               <div
                 key={sub.id}
                 className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row items-start justify-between gap-6"
               >
-                <div className="space-y-2 flex-1">
-                  <div className="text-xs font-mono text-indigo-600 dark:text-indigo-400">
-                    {sub.status} · Submitted {formatShortDate(sub.submitted_at)}
-                  </div>
-                  <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
-                    {sub.task_title} — Escrow:{' '}
-                    <span className="font-mono text-emerald-600">
-                      {formatPaise(sub.reward_paise_locked)}
+                <div className="space-y-3 flex-1 w-full">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                      <span
+                        className={`px-2.5 py-0.5 rounded-lg font-bold ${
+                          sub.status === 'APPROVED'
+                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                            : sub.status === 'REJECTED'
+                            ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                            : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                        }`}
+                      >
+                        {sub.status}
+                      </span>
+                      <span className="text-slate-500">
+                        Submission ID: <strong className="text-slate-800 dark:text-slate-200">{sub.id}</strong>
+                      </span>
+                      <span className="text-slate-400">·</span>
+                      <span className="text-slate-500">
+                        Submitted: <strong>{formatShortDate(sub.submitted_at)}</strong>
+                      </span>
+                    </div>
+
+                    <span
+                      className={`px-2.5 py-0.5 rounded-lg font-mono text-[11px] font-semibold ${
+                        sub.proof_storage_status === 'FAILED_TELEGRAM_UPLOAD'
+                          ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                          : 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+                      }`}
+                    >
+                      Telegram Storage: {sub.proof_storage_status || 'STORED'}
                     </span>
-                  </h3>
-                  <div className="text-xs text-slate-600 dark:text-slate-300">
-                    User: <strong>{sub.first_name} (@{sub.username})</strong>
                   </div>
-                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800 text-xs font-mono space-y-1">
-                    <div>User Proof Note: &ldquo;{sub.user_notes}&rdquo;</div>
-                    {sub.video_proof_url && (
-                      <div className="text-rose-600 dark:text-rose-400">
-                        Video Proof URL: {sub.video_proof_url}
+
+                  <div>
+                    <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
+                      {sub.task_title} — Escrow Reward:{' '}
+                      <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                        {formatPaise(sub.reward_paise_locked)}
+                      </span>
+                    </h3>
+                    <div className="mt-1 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs text-slate-600 dark:text-slate-300">
+                      <div>
+                        User: <strong>{sub.first_name} {sub.last_name || ''}</strong> ({sub.username ? `@${sub.username}` : 'No username'})
+                      </div>
+                      <div className="font-mono">
+                        Telegram ID: <strong>{sub.telegram_id}</strong> · Risk: <strong>{sub.risk_tier || 'LOW'}</strong>
+                      </div>
+                      <div className="font-mono">
+                        Task ID: <strong>{sub.task_id}</strong> ({sub.task_category})
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700 text-xs font-mono space-y-1">
+                    <div>
+                      <span className="text-slate-500">User Proof Note:</span> &ldquo;{sub.user_notes || 'Completed task steps'}&rdquo;
+                    </div>
+                    {sub.telegram_message_id && (
+                      <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-4 gap-y-1">
+                        <span>Channel Chat ID: <strong>{sub.telegram_chat_id}</strong></span>
+                        <span>Message ID: <strong>#{sub.telegram_message_id}</strong></span>
+                        {sub.telegram_file_id && (
+                          <span className="truncate max-w-xs">File ID: <strong>{sub.telegram_file_id}</strong></span>
+                        )}
                       </div>
                     )}
                   </div>
 
                   {sub.status === 'PENDING_APPROVAL' && (
-                    <div className="pt-2 flex flex-wrap items-center gap-3">
+                    <div className="pt-1 flex flex-wrap items-center gap-3">
                       <button
                         onClick={() => handleReviewSubmission(sub.id, 'APPROVE')}
-                        className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                       >
                         <CheckCircle2 className="w-4 h-4" />
                         Approve & Release {formatPaise(sub.reward_paise_locked)}
@@ -1944,7 +2022,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                       />
                       <button
                         onClick={() => handleReviewSubmission(sub.id, 'REJECT')}
-                        className="px-4 py-2 rounded-xl bg-rose-600 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                        className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                       >
                         <XCircle className="w-4 h-4" />
                         Reject & Reverse Escrow
@@ -1953,15 +2031,36 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                   )}
                 </div>
 
-                {sub.screenshot_proof_urls?.[0] && (
-                  <div className="w-full lg:w-56 h-36 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 shrink-0">
-                    <SafeIllustratedImage
-                      src={sub.screenshot_proof_urls[0]}
-                      alt="User Proof Screenshot"
-                      className="w-full h-full object-cover"
-                    />
+                {/* Right Column: View Proof on Telegram Action Card (No direct binary/image rendering) */}
+                <div className="w-full lg:w-64 p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 shrink-0 flex flex-col justify-between space-y-3">
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                      Private Channel Proof
+                    </div>
+                    <div className="text-xs text-slate-600 dark:text-slate-300">
+                      {sub.telegram_message_link
+                        ? `Stored in private Telegram channel (Post #${sub.telegram_message_id || 'N/A'}).`
+                        : 'Auto-verified task or no Telegram image attached.'}
+                    </div>
                   </div>
-                )}
+
+                  {sub.telegram_message_link ? (
+                    <a
+                      href={sub.telegram_message_link}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="w-full py-2.5 px-3.5 rounded-xl bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-600 hover:to-blue-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      View Proof on Telegram
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  ) : (
+                    <div className="w-full py-2 px-3 rounded-xl bg-slate-200/70 dark:bg-slate-700/50 text-slate-500 dark:text-slate-400 font-mono text-[11px] text-center">
+                      No Telegram Proof Link
+                    </div>
+                  )}
+                </div>
               </div>
             ))}
           </div>
