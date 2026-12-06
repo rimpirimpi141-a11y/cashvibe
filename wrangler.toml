@@ -1,0 +1,38 @@
+# ============================================================================
+# CashVibe — Cloudflare Workers + D1 Production Configuration
+# ============================================================================
+name = "cashvibe-backend-worker"
+main = "backend/cloudflare-worker.js"
+compatibility_date = "2025-02-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+NODE_ENV = "production"
+ALLOW_DEV_PREVIEW = "false"
+SUPER_ADMIN_ID = "8670903515"
+ADMIN_LOGIN_ID = "cashbibe@334356"
+TELEGRAM_BOT_USERNAME = "CashVibeofficialbot"
+MANDATORY_UPDATES_CHANNEL_ID = "@cashvibeUpdates"
+MANDATORY_DISCUSSION_GROUP_ID = "@Cashvibehelp"
+
+# 1. REQUIRED: Existing Production Cloudflare D1 Database (cashvibe-db)
+[[d1_databases]]
+binding = "D1_DB"
+database_name = "cashvibe-db"
+database_id = "0692fa7a-b07a-427f-abee-8e4425e559ed"
+migrations_dir = "migrations"
+
+# 2. OPTIONAL (Scale-Up Only): Cloudflare R2 Bucket for Task Screenshot Binary Storage
+# [[r2_buckets]]
+# binding = "R2_PROOFS_BUCKET"
+# bucket_name = "cashvibe-proofs-media"
+
+# 3. OPTIONAL (Scale-Up Only): Cloudflare Queues for High-Volume Async Broadcasts
+# [[queues.producers]]
+# binding = "BROADCAST_QUEUE"
+# queue = "cashvibe-background-jobs"
+#
+# [[queues.consumers]]
+# queue = "cashvibe-background-jobs"
+# max_batch_size = 25
+# max_batch_timeout = 5

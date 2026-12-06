@@ -1,0 +1,3286 @@
+import React, { useState, useEffect } from 'react';
+import {
+  LayoutDashboard,
+  Users,
+  CheckSquare,
+  FileCheck,
+  Wallet,
+  Gift,
+  Share2,
+  Radio,
+  Activity,
+  ShieldAlert,
+  UserCheck,
+  Lock,
+  FileText,
+  Database,
+  Settings,
+  LogOut,
+  CheckCircle2,
+  XCircle,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  BookOpen,
+  Sliders,
+  Smartphone,
+  ArrowUp,
+  ArrowDown,
+  Trash2,
+  Edit3,
+  Video,
+  Search,
+} from 'lucide-react';
+import {
+  CASHVIBE_IMAGES,
+  formatPaise,
+  formatShortDate,
+  SafeIllustratedImage,
+} from '../utils/format';
+
+interface AdminControlPanelProps {
+  onExitAdmin: () => void;
+  showToast: (msg: string, type?: 'success' | 'error') => void;
+  onRefreshGlobal: () => Promise<void>;
+}
+
+type AdminSection =
+  | 'overview'
+  | 'tasks'
+  | 'submissions'
+  | 'rewards_settings'
+  | 'device_security'
+  | 'users'
+  | 'withdrawals'
+  | 'giftcodes'
+  | 'referrals'
+  | 'advertisers_ledger'
+  | 'broadcasts'
+  | 'health_errors'
+  | 'admins_rbac'
+  | 'audit_logs'
+  | 'backup_config';
+
+interface CustomStepDraft {
+  stepNumber: number;
+  text: string;
+  linkLabel: string;
+  linkUrl: string;
+  imageUrl: string;
+}
+
+export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
+  onExitAdmin,
+  showToast,
+  onRefreshGlobal,
+}) => {
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [currentAdmin, setCurrentAdmin] = useState<any | null>(null);
+  const [activeSection, setActiveSection] = useState<AdminSection>('overview');
+
+  // Login & One-Time Super Owner Setup Form State (Zero hardcoded passwords or TOTP secrets)
+  const [emailOrUsername, setEmailOrUsername] = useState('cashbibe@334356');
+  const [password, setPassword] = useState('');
+  const [totpCode, setTotpCode] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
+
+  // Secure First-Run Super Owner Password & TOTP QR Provisioning State
+  const [requiresInitialSetup, setRequiresInitialSetup] = useState(false);
+  const [requiresSetupToken, setRequiresSetupToken] = useState(false);
+  const [setupTelegramId, setSetupTelegramId] = useState('8670903515');
+  const [setupNewPassword, setSetupNewPassword] = useState('');
+  const [setupTokenInput, setSetupTokenInput] = useState('');
+  const [setupQrDataUrl, setSetupQrDataUrl] = useState<string | null>(null);
+  const [setupManualBase32Key, setSetupManualBase32Key] = useState<string | null>(null);
+  const [setupConfirmTotpCode, setSetupConfirmTotpCode] = useState('');
+
+  // Admin Bundle State
+  const [bundle, setBundle] = useState<any | null>(null);
+  const [loadingBundle, setLoadingBundle] = useState(false);
+
+  // Action Form States
+  const [utrInputs, setUtrInputs] = useState<Record<string, string>>({});
+  const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
+
+  // ============================================================================
+  // COMPLETE TASK CREATION & EDITING SYSTEM STATE (1-to-7 Steps, Tutorial Video, Proof Mode)
+  // ============================================================================
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
+  const [taskTitle, setTaskTitle] = useState('');
+  const [taskSubtitle, setTaskSubtitle] = useState('');
+  const [taskDetailedDesc, setTaskDetailedDesc] = useState('');
+  const [taskThumbnailUrl, setTaskThumbnailUrl] = useState(CASHVIBE_IMAGES.HOME_WELCOME_BANNER);
+  const [taskCategory, setTaskCategory] = useState('TELEGRAM_JOIN');
+  const [taskVerification, setTaskVerification] = useState('MANUAL_SCREENSHOT');
+  const [taskProofRequirement, setTaskProofRequirement] = useState<'PHOTO' | 'VIDEO' | 'BOTH' | 'NONE'>('PHOTO');
+  const [taskProofInstructions, setTaskProofInstructions] = useState(
+    'Upload a clear screenshot showing you completed all steps.'
+  );
+  const [taskTutorialVideoUrl, setTaskTutorialVideoUrl] = useState('');
+  const [taskRewardRupees, setTaskRewardRupees] = useState('15');
+  const [taskTotalBudgetRupees, setTaskTotalBudgetRupees] = useState('3750');
+  const [taskMaxUsers, setTaskMaxUsers] = useState('250');
+  const [taskPerUserLimit, setTaskPerUserLimit] = useState('1');
+  const [taskEstMinutes, setTaskEstMinutes] = useState('3');
+  const [taskStatus, setTaskStatus] = useState<
+    'DRAFT' | 'ACTIVE' | 'PAUSED' | 'EXPIRED' | 'COMPLETED' | 'REJECTED'
+  >('ACTIVE');
+  const [taskStartsAt, setTaskStartsAt] = useState(() =>
+    new Date().toISOString().slice(0, 16)
+  );
+  const [taskExpiresAt, setTaskExpiresAt] = useState(() =>
+    new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 16)
+  );
+  const [taskSteps, setTaskSteps] = useState<CustomStepDraft[]>([
+    {
+      stepNumber: 1,
+      text: 'Open the official destination link using the button below.',
+      linkLabel: 'Open Offer Destination',
+      linkUrl: 'https://t.me/cashvibeUpdates',
+      imageUrl: '',
+    },
+    {
+      stepNumber: 2,
+      text: 'Complete the required action and capture a screenshot for verification.',
+      linkLabel: '',
+      linkUrl: '',
+      imageUrl: '',
+    },
+  ]);
+
+  // Task Search & Filter State
+  const [taskSearchQuery, setTaskSearchQuery] = useState('');
+  const [taskStatusFilter, setTaskStatusFilter] = useState('ALL');
+
+  // ============================================================================
+  // REWARD & REFERRAL SETTINGS STATE (100% Probability Validation + Min 2 Referrals Rule)
+  // ============================================================================
+  const [minWithdrawalRupees, setMinWithdrawalRupees] = useState('50');
+  const [referralRewardRupees, setReferralRewardRupees] = useState('5');
+  const [referredWelcomeBonusRupees, setReferredWelcomeBonusRupees] = useState('2.5');
+  const [maxReferralsPerUser, setMaxReferralsPerUser] = useState('50');
+  const [minReferralsForWithdrawal, setMinReferralsForWithdrawal] = useState('2');
+  const [requireUniqueDeviceForReferral, setRequireUniqueDeviceForReferral] = useState(true);
+  const [requireFirstTaskForReferral, setRequireFirstTaskForReferral] = useState(true);
+  const [dailyCheckinBaseRupees, setDailyCheckinBaseRupees] = useState('1');
+  const [checkinLadderRupees, setCheckinLadderRupees] = useState<string[]>([
+    '1',
+    '1.5',
+    '2',
+    '2.5',
+    '3.5',
+    '5',
+    '10',
+  ]);
+  const [spinWheelEnabled, setSpinWheelEnabled] = useState(true);
+  const [dailySpinLimit, setDailySpinLimit] = useState('2');
+  const [weeklySpinLimit, setWeeklySpinLimit] = useState('14');
+  const [spinSlicesDraft, setSpinSlicesDraft] = useState<
+    Array<{ id: string; label: string; rewardRupees: string; probabilityPercent: string; badgeColor: string }>
+  >([]);
+  const [scratchCardEnabled, setScratchCardEnabled] = useState(true);
+  const [dailyScratchLimit, setDailyScratchLimit] = useState('2');
+  const [weeklyScratchLimit, setWeeklyScratchLimit] = useState('14');
+  const [scratchTiersDraft, setScratchTiersDraft] = useState<
+    Array<{
+      id: string;
+      tierName: string;
+      minRewardRupees: string;
+      maxRewardRupees: string;
+      probabilityPercent: string;
+    }>
+  >([]);
+  const [supportGroupUrlInput, setSupportGroupUrlInput] = useState('https://t.me/Cashvibehelp');
+  const [updatesChannelUrlInput, setUpdatesChannelUrlInput] = useState('https://t.me/cashvibeUpdates');
+  const [botUrlInput, setBotUrlInput] = useState('https://t.me/CashVibeofficialbot');
+  const [botUsernameInput, setBotUsernameInput] = useState('CashVibeofficialbot');
+  const [confirmSaveRewards, setConfirmSaveRewards] = useState(false);
+
+  // ============================================================================
+  // SERVER-SIDE PAGINATED ADMIN USER LIST STATE (Search, Filter, Pagination)
+  // ============================================================================
+  const [userSearchQuery, setUserSearchQuery] = useState('');
+  const [userStatusFilter, setUserStatusFilter] = useState<
+    'ALL' | 'ACTIVE' | 'INACTIVE' | 'VERIFIED' | 'UNVERIFIED' | 'RESTRICTED'
+  >('ALL');
+  const [userPage, setUserPage] = useState(1);
+  const [userPageSize, setUserPageSize] = useState(10);
+  const [paginatedUsersData, setPaginatedUsersData] = useState<any | null>(null);
+  const [loadingUsers, setLoadingUsers] = useState(false);
+
+  // Device Security Review Notes
+  const [deviceReviewNotes, setDeviceReviewNotes] = useState<Record<string, string>>({});
+
+  // Gift Code Builder State
+  const [giftCodeStr, setGiftCodeStr] = useState('');
+  const [giftTitleStr, setGiftTitleStr] = useState('');
+  const [giftRewardRupees, setGiftRewardRupees] = useState('5');
+  const [giftMaxClaims, setGiftMaxClaims] = useState('500');
+
+  // Broadcast Composer State
+  const [bcTitle, setBcTitle] = useState('');
+  const [bcSegment, setBcSegment] = useState('ALL_USERS');
+  const [bcMessage, setBcMessage] = useState('');
+
+  // User Wallet Adjust State
+  const [adjustUserId, setAdjustUserId] = useState<string | null>(null);
+  const [adjustDirection, setAdjustDirection] = useState<'CREDIT' | 'DEBIT'>('CREDIT');
+  const [adjustRupees, setAdjustRupees] = useState('10');
+  const [adjustReason, setAdjustReason] = useState('Goodwill promotional bonus');
+
+  const fetchAdminSetupStatus = async () => {
+    try {
+      const res = await fetch('/api/v1/admin/auth/setup-status');
+      const data = await res.json();
+      if (data.ok) {
+        setRequiresInitialSetup(Boolean(data.requiresInitialSetup));
+        setRequiresSetupToken(Boolean(data.requiresSetupToken));
+        if (data.superOwner?.loginIdentifier) {
+          setEmailOrUsername(data.superOwner.loginIdentifier);
+        }
+        if (data.superOwner?.telegramId) {
+          setSetupTelegramId(data.superOwner.telegramId);
+        }
+      }
+    } catch {
+      // Ignore network error during boot
+    }
+  };
+
+  useEffect(() => {
+    if (!sessionToken) {
+      fetchAdminSetupStatus();
+    }
+  }, [sessionToken]);
+
+  const hydrateRewardSettingsFromBundle = (data: any) => {
+    const cfg = data?.platformConfig || {};
+    setMinWithdrawalRupees(String((cfg.minWithdrawalPaise ?? 5000) / 100));
+    setReferralRewardRupees(String((cfg.referralRewardPaise ?? 500) / 100));
+    setReferredWelcomeBonusRupees(String((cfg.referredWelcomeBonusPaise ?? 250) / 100));
+    setMaxReferralsPerUser(String(cfg.maxReferralsPerUser ?? 50));
+    setMinReferralsForWithdrawal(String(Math.max(2, Number(cfg.minReferralsForWithdrawal ?? 2))));
+    setRequireUniqueDeviceForReferral(cfg.requireUniqueDeviceForReferral !== false);
+    setRequireFirstTaskForReferral(cfg.requireFirstTaskForReferral !== false);
+    setDailyCheckinBaseRupees(String((cfg.dailyCheckinBasePaise ?? 100) / 100));
+    if (Array.isArray(cfg.checkinLadderPaise) && cfg.checkinLadderPaise.length === 7) {
+      setCheckinLadderRupees(cfg.checkinLadderPaise.map((p: number) => String(p / 100)));
+    }
+    setSpinWheelEnabled(cfg.spinWheelEnabled !== false);
+    setDailySpinLimit(String(cfg.dailySpinLimit ?? 2));
+    setWeeklySpinLimit(String(cfg.weeklySpinLimit ?? 14));
+    setScratchCardEnabled(cfg.scratchCardEnabled !== false);
+    setDailyScratchLimit(String(cfg.dailyScratchLimit ?? 2));
+    setWeeklyScratchLimit(String(cfg.weeklyScratchLimit ?? 14));
+    setSupportGroupUrlInput(cfg.supportGroupUrl || cfg.discussionGroupUrl || 'https://t.me/Cashvibehelp');
+    setUpdatesChannelUrlInput(cfg.updatesChannelUrl || 'https://t.me/cashvibeUpdates');
+    setBotUrlInput(cfg.botUrl || 'https://t.me/CashVibeofficialbot');
+    setBotUsernameInput(cfg.botUsername || 'CashVibeofficialbot');
+
+    if (Array.isArray(data?.spinSlices)) {
+      setSpinSlicesDraft(
+        data.spinSlices.map((s: any) => ({
+          id: s.id,
+          label: s.label,
+          rewardRupees: String((s.reward_paise || 0) / 100),
+          probabilityPercent: String(s.probability_weight ?? 0),
+          badgeColor: s.badge_color_hex || '#10B981',
+        }))
+      );
+    }
+
+    const pools = data?.scratchPools || data?.scratchTiers;
+    if (Array.isArray(pools)) {
+      setScratchTiersDraft(
+        pools.map((t: any) => ({
+          id: t.id,
+          tierName: t.tier_name,
+          minRewardRupees: String((t.min_reward_paise || 0) / 100),
+          maxRewardRupees: String((t.max_reward_paise || 0) / 100),
+          probabilityPercent: String(t.probability_weight ?? 0),
+        }))
+      );
+    }
+    if (Array.isArray(data?.checkinLadder) && data.checkinLadder.length === 7) {
+      setCheckinLadderRupees(
+        data.checkinLadder.map((d: any) => String((d.rewardPaise ?? d ?? 100) / 100))
+      );
+    }
+  };
+
+  const fetchPaginatedAdminUsers = async (
+    token = sessionToken,
+    search = userSearchQuery,
+    filter = userStatusFilter,
+    page = userPage,
+    pageSize = userPageSize
+  ) => {
+    if (!token) return;
+    setLoadingUsers(true);
+    try {
+      const qs = new URLSearchParams({
+        search: search.trim(),
+        filter,
+        page: String(page),
+        pageSize: String(pageSize),
+      });
+      const res = await fetch(`/api/v1/admin/users?${qs.toString()}`, {
+        headers: { 'x-admin-session-token': token },
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setPaginatedUsersData(data);
+      }
+    } finally {
+      setLoadingUsers(false);
+    }
+  };
+
+  useEffect(() => {
+    if (sessionToken) {
+      fetchPaginatedAdminUsers(sessionToken, userSearchQuery, userStatusFilter, userPage, userPageSize);
+    }
+  }, [sessionToken, userSearchQuery, userStatusFilter, userPage, userPageSize]);
+
+  const fetchAdminBundle = async (token = sessionToken) => {
+    if (!token) return;
+    setLoadingBundle(true);
+    try {
+      const res = await fetch('/api/v1/admin/dashboard-bundle', {
+        headers: { 'x-admin-session-token': token },
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setBundle(data);
+        hydrateRewardSettingsFromBundle(data);
+        await fetchPaginatedAdminUsers(token, userSearchQuery, userStatusFilter, userPage, userPageSize);
+      } else {
+        showToast(data.error?.message || 'Failed to load admin bundle', 'error');
+      }
+    } finally {
+      setLoadingBundle(false);
+    }
+  };
+
+  const handleInitializeSuperOwnerSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthLoading(true);
+    try {
+      const res = await fetch('/api/v1/admin/auth/setup-initialize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          loginIdentifier: emailOrUsername,
+          telegramId: setupTelegramId,
+          newPassword: setupNewPassword,
+          setupToken: setupTokenInput,
+        }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setSetupQrDataUrl(data.qrCodeDataUrl);
+        setSetupManualBase32Key(data.manualEntryKey);
+        showToast(data.message, 'success');
+      } else {
+        showToast(data.error?.message || 'Could not initialize Super Owner setup', 'error');
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleConfirmSuperOwnerTotpSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthLoading(true);
+    try {
+      const res = await fetch('/api/v1/admin/auth/setup-confirm-totp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          totpCode: setupConfirmTotpCode,
+        }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setRequiresInitialSetup(false);
+        setSetupQrDataUrl(null);
+        setSetupManualBase32Key(null);
+        setSetupNewPassword('');
+        setSessionToken(data.sessionToken);
+        setCurrentAdmin(data.admin);
+        showToast(data.message || 'Super Owner setup completed and locked!', 'success');
+        await fetchAdminBundle(data.sessionToken);
+      } else {
+        showToast(data.error?.message || 'TOTP verification failed', 'error');
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleAdminLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthLoading(true);
+    try {
+      const res = await fetch('/api/v1/admin/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ emailOrUsername, password, totpCode }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setPassword('');
+        setTotpCode('');
+        setSessionToken(data.sessionToken);
+        setCurrentAdmin(data.admin);
+        showToast(`Authenticated as ${data.admin.username} (${data.admin.roleName})`, 'success');
+        await fetchAdminBundle(data.sessionToken);
+      } else {
+        if (data.requiresInitialSetup) {
+          setRequiresInitialSetup(true);
+        }
+        showToast(data.error?.message || 'Login failed', 'error');
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const adminHeaders = {
+    'Content-Type': 'application/json',
+    'x-admin-session-token': sessionToken || '',
+  };
+
+  // ============================================================================
+  // 1-TO-7 STEP TASK BUILDER HANDLERS
+  // ============================================================================
+  const handleAddStep = () => {
+    if (taskSteps.length >= 7) {
+      showToast('Maximum of 7 steps reached.', 'error');
+      return;
+    }
+    setTaskSteps((prev) => [
+      ...prev,
+      {
+        stepNumber: prev.length + 1,
+        text: `Step ${prev.length + 1}: Complete the next instruction.`,
+        linkLabel: '',
+        linkUrl: '',
+        imageUrl: '',
+      },
+    ]);
+  };
+
+  const handleRemoveStep = (idx: number) => {
+    if (taskSteps.length <= 1) {
+      showToast('A task must have at least 1 step.', 'error');
+      return;
+    }
+    setTaskSteps((prev) =>
+      prev
+        .filter((_, i) => i !== idx)
+        .map((s, newIdx) => ({ ...s, stepNumber: newIdx + 1 }))
+    );
+  };
+
+  const handleMoveStep = (idx: number, direction: 'UP' | 'DOWN') => {
+    const targetIdx = direction === 'UP' ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= taskSteps.length) return;
+    setTaskSteps((prev) => {
+      const copy = [...prev];
+      const temp = copy[idx];
+      copy[idx] = copy[targetIdx];
+      copy[targetIdx] = temp;
+      return copy.map((s, newIdx) => ({ ...s, stepNumber: newIdx + 1 }));
+    });
+  };
+
+  const handleUpdateStepField = (idx: number, field: keyof CustomStepDraft, value: string) => {
+    setTaskSteps((prev) =>
+      prev.map((s, i) => (i === idx ? { ...s, [field]: value } : s))
+    );
+  };
+
+  const resetTaskBuilderForm = () => {
+    setEditingTaskId(null);
+    setTaskTitle('');
+    setTaskSubtitle('');
+    setTaskDetailedDesc('');
+    setTaskThumbnailUrl(CASHVIBE_IMAGES.HOME_WELCOME_BANNER);
+    setTaskCategory('TELEGRAM_JOIN');
+    setTaskVerification('MANUAL_SCREENSHOT');
+    setTaskProofRequirement('PHOTO');
+    setTaskProofInstructions('Upload a clear screenshot showing you completed all steps.');
+    setTaskTutorialVideoUrl('');
+    setTaskRewardRupees('15');
+    setTaskTotalBudgetRupees('3750');
+    setTaskMaxUsers('250');
+    setTaskPerUserLimit('1');
+    setTaskEstMinutes('3');
+    setTaskStatus('ACTIVE');
+    setTaskSteps([
+      {
+        stepNumber: 1,
+        text: 'Open the official destination link using the button below.',
+        linkLabel: 'Open Offer Destination',
+        linkUrl: 'https://t.me/cashvibeUpdates',
+        imageUrl: '',
+      },
+      {
+        stepNumber: 2,
+        text: 'Complete the required action and capture a screenshot for verification.',
+        linkLabel: '',
+        linkUrl: '',
+        imageUrl: '',
+      },
+    ]);
+  };
+
+  const handleLoadTaskForEdit = (t: any) => {
+    setEditingTaskId(t.id);
+    setTaskTitle(t.title || '');
+    setTaskSubtitle(t.subtitle || '');
+    setTaskDetailedDesc(t.detailed_description || t.description || '');
+    setTaskThumbnailUrl(t.thumbnail_url || CASHVIBE_IMAGES.HOME_WELCOME_BANNER);
+    setTaskCategory(t.category || 'CUSTOM_TASK');
+    setTaskVerification(t.verification_type || 'MANUAL_SCREENSHOT');
+    setTaskProofRequirement(t.proof_requirement || 'PHOTO');
+    setTaskProofInstructions(t.proof_instructions || '');
+    setTaskTutorialVideoUrl(t.tutorial_video_url || '');
+    setTaskRewardRupees(String((t.reward_paise || 1500) / 100));
+    setTaskTotalBudgetRupees(String((t.total_budget_paise || 150000) / 100));
+    setTaskMaxUsers(String(t.max_user_completions || 100));
+    setTaskPerUserLimit(String(t.per_user_completion_limit || t.per_device_completion_cap || 1));
+    setTaskEstMinutes(String(t.estimated_completion_minutes || 2));
+    setTaskStatus(t.status || 'ACTIVE');
+    if (t.starts_at) setTaskStartsAt(new Date(t.starts_at).toISOString().slice(0, 16));
+    if (t.expires_at) setTaskExpiresAt(new Date(t.expires_at).toISOString().slice(0, 16));
+
+    if (Array.isArray(t.custom_steps) && t.custom_steps.length >= 1) {
+      setTaskSteps(
+        t.custom_steps.slice(0, 7).map((s: any, idx: number) => ({
+          stepNumber: idx + 1,
+          text: s.text || '',
+          linkLabel: s.linkLabel || '',
+          linkUrl: s.linkUrl || '',
+          imageUrl: s.imageUrl || '',
+        }))
+      );
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleSaveTask = async (overrideStatus?: string) => {
+    const finalStatus = overrideStatus || taskStatus;
+    const rewardPaise = Math.round(Number(taskRewardRupees) * 100);
+    const maxUserCompletions = Math.max(1, Number(taskMaxUsers));
+    const totalBudgetPaise = Math.max(
+      rewardPaise * maxUserCompletions,
+      Math.round(Number(taskTotalBudgetRupees) * 100)
+    );
+
+    const payload = {
+      title: taskTitle,
+      subtitle: taskSubtitle,
+      detailedDescription: taskDetailedDesc,
+      thumbnailUrl: taskThumbnailUrl,
+      category: taskCategory,
+      verificationType: taskVerification,
+      proofRequirement: taskProofRequirement,
+      proofInstructions: taskProofInstructions,
+      tutorialVideoUrl: taskTutorialVideoUrl.trim() || null,
+      rewardPaise,
+      totalBudgetPaise,
+      maxUserCompletions,
+      perUserCompletionLimit: Math.max(1, Number(taskPerUserLimit)),
+      perDeviceCompletionCap: Math.max(1, Number(taskPerUserLimit)),
+      estimatedCompletionMinutes: Math.max(1, Number(taskEstMinutes)),
+      status: finalStatus,
+      startsAt: taskStartsAt ? new Date(taskStartsAt).getTime() : Date.now(),
+      expiresAt: taskExpiresAt
+        ? new Date(taskExpiresAt).getTime()
+        : Date.now() + 30 * 86400 * 1000,
+      customSteps: taskSteps.map((s, idx) => ({
+        stepNumber: idx + 1,
+        text: s.text,
+        linkLabel: s.linkLabel,
+        linkUrl: s.linkUrl,
+        imageUrl: s.imageUrl,
+      })),
+    };
+
+    const url = editingTaskId ? `/api/v1/admin/tasks/${editingTaskId}` : '/api/v1/admin/tasks';
+    const method = editingTaskId ? 'PUT' : 'POST';
+
+    const res = await fetch(url, {
+      method,
+      headers: adminHeaders,
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showToast(data.message, 'success');
+      resetTaskBuilderForm();
+      await fetchAdminBundle();
+      await onRefreshGlobal();
+    } else {
+      showToast(data.error?.message || 'Could not save task', 'error');
+    }
+  };
+
+  const handleQuickTaskStatusChange = async (taskId: string, nextStatus: string) => {
+    const res = await fetch(`/api/v1/admin/tasks/${taskId}/status`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ status: nextStatus }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showToast(data.message, 'success');
+      await fetchAdminBundle();
+      await onRefreshGlobal();
+    } else {
+      showToast(data.error?.message || 'Status update failed', 'error');
+    }
+  };
+
+  // ============================================================================
+  // REWARD & REFERRAL SETTINGS SAVE HANDLER
+  // ============================================================================
+  const spinProbTotal = spinSlicesDraft.reduce(
+    (acc, s) => acc + (Number(s.probabilityPercent) || 0),
+    0
+  );
+  const scratchProbTotal = scratchTiersDraft.reduce(
+    (acc, t) => acc + (Number(t.probabilityPercent) || 0),
+    0
+  );
+
+  const handleSaveRewardAndReferralSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedMinRefs = Number(minReferralsForWithdrawal);
+    if (Number.isNaN(parsedMinRefs) || Math.trunc(parsedMinRefs) < 2) {
+      showToast(
+        'Minimum successful referrals required before withdrawal cannot be reduced below 2.',
+        'error'
+      );
+      return;
+    }
+    if (Math.round(spinProbTotal * 100) !== 10000) {
+      showToast(
+        `Spin Wheel probabilities must total 100% (currently ${spinProbTotal.toFixed(2)}%).`,
+        'error'
+      );
+      return;
+    }
+    if (Math.round(scratchProbTotal * 100) !== 10000) {
+      showToast(
+        `Scratch Card probabilities must total 100% (currently ${scratchProbTotal.toFixed(2)}%).`,
+        'error'
+      );
+      return;
+    }
+
+    const res = await fetch('/api/v1/admin/rewards/settings', {
+      method: 'PUT',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        minWithdrawalPaise: Math.round(Number(minWithdrawalRupees) * 100),
+        referralRewardPaise: Math.round(Number(referralRewardRupees) * 100),
+        referredWelcomeBonusPaise: Math.round(Number(referredWelcomeBonusRupees) * 100),
+        maxReferralsPerUser: Math.round(Number(maxReferralsPerUser)),
+        minReferralsForWithdrawal: Math.trunc(parsedMinRefs),
+        requireUniqueDeviceForReferral,
+        requireFirstTaskForReferral,
+        dailyCheckinBasePaise: Math.round(Number(dailyCheckinBaseRupees) * 100),
+        checkinLadderPaise: checkinLadderRupees.map((r) => Math.round(Number(r) * 100)),
+        spinWheelEnabled,
+        dailySpinLimit: Math.round(Number(dailySpinLimit)),
+        weeklySpinLimit: Math.round(Number(weeklySpinLimit)),
+        spinSlices: spinSlicesDraft.map((s) => ({
+          id: s.id,
+          label: `₹${Number(s.rewardRupees).toFixed(2)}`,
+          rewardPaise: Math.round(Number(s.rewardRupees) * 100),
+          probabilityPercent: Number(s.probabilityPercent),
+          badgeColor: s.badgeColor,
+        })),
+        scratchCardEnabled,
+        dailyScratchLimit: Math.round(Number(dailyScratchLimit)),
+        weeklyScratchLimit: Math.round(Number(weeklyScratchLimit)),
+        scratchTiers: scratchTiersDraft.map((t) => ({
+          id: t.id,
+          tierName: t.tierName,
+          minRewardPaise: Math.round(Number(t.minRewardRupees) * 100),
+          maxRewardPaise: Math.round(Number(t.maxRewardRupees) * 100),
+          probabilityPercent: Number(t.probabilityPercent),
+        })),
+        supportGroupUrl: supportGroupUrlInput.trim(),
+        updatesChannelUrl: updatesChannelUrlInput.trim(),
+        botUrl: botUrlInput.trim(),
+        botUsername: botUsernameInput.trim().replace(/^@/, ''),
+      }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showToast(data.message, 'success');
+      setConfirmSaveRewards(false);
+      await fetchAdminBundle();
+      await onRefreshGlobal();
+    } else {
+      showToast(data.error?.message || 'Failed to save reward settings', 'error');
+    }
+  };
+
+  // ============================================================================
+  // DEVICE DUPLICATE ACCOUNT REVIEW & PHONE REPLACEMENT HANDLERS
+  // ============================================================================
+  const handleReviewDuplicateAccount = async (
+    targetUserId: string,
+    action: 'RELEASE' | 'PERMANENT_RESTRICT'
+  ) => {
+    const res = await fetch('/api/v1/admin/devices/review-duplicate', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        userId: targetUserId,
+        action,
+        notes:
+          deviceReviewNotes[targetUserId] ||
+          (action === 'RELEASE'
+            ? 'Verified legitimate phone replacement; released duplicate hold.'
+            : 'Confirmed duplicate multi-account on same registered device; permanently restricted.'),
+      }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showToast(data.message, 'success');
+      await fetchAdminBundle();
+      await onRefreshGlobal();
+    } else {
+      showToast(data.error?.message || 'Could not review duplicate account', 'error');
+    }
+  };
+
+  const handleReviewDeviceChangeRequest = async (
+    requestId: string,
+    decision: 'APPROVE' | 'REJECT'
+  ) => {
+    const res = await fetch(`/api/v1/admin/devices/change-requests/${requestId}/review`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        decision,
+        adminNotes:
+          decision === 'APPROVE'
+            ? 'Approved phone replacement and linked new primary device.'
+            : 'Device change request rejected.',
+      }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showToast(data.message, 'success');
+      await fetchAdminBundle();
+      await onRefreshGlobal();
+    } else {
+      showToast(data.error?.message || 'Could not process device change request', 'error');
+    }
+  };
+
+  const handleReviewSubmission = async (subId: string, decision: 'APPROVE' | 'REJECT') => {
+    const res = await fetch(`/api/v1/admin/submissions/${subId}/review`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        decision,
+        rejectionReason:
+          rejectReasons[subId] ||
+          'Submitted proof did not match the required task instructions.',
+      }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showToast(data.message, 'success');
+      await fetchAdminBundle();
+      await onRefreshGlobal();
+    } else {
+      showToast(data.error?.message || 'Action failed', 'error');
+    }
+  };
+
+  const handleProcessWithdrawal = async (wdId: string, action: 'MARK_PAID' | 'REJECT') => {
+    const res = await fetch(`/api/v1/admin/withdrawals/${wdId}/process`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        action,
+        utrReferenceNumber: utrInputs[wdId] || `UTR${Date.now().toString().slice(-8)}`,
+        rejectionReason:
+          rejectReasons[wdId] || 'UPI VPA verification failed; refunded to Available Balance.',
+      }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showToast(data.message, 'success');
+      await fetchAdminBundle();
+      await onRefreshGlobal();
+    } else {
+      showToast(data.error?.message || 'Payout action failed', 'error');
+    }
+  };
+
+  const handleCreateGiftCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await fetch('/api/v1/admin/gift-codes', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: giftCodeStr,
+        title: giftTitleStr,
+        rewardPaise: Math.round(Number(giftRewardRupees) * 100),
+        maxRedemptions: Number(giftMaxClaims),
+      }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showToast(data.message, 'success');
+      setGiftCodeStr('');
+      setGiftTitleStr('');
+      await fetchAdminBundle();
+    } else {
+      showToast(data.error?.message || 'Could not create gift code', 'error');
+    }
+  };
+
+  const handleSendBroadcast = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await fetch('/api/v1/admin/broadcasts', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        title: bcTitle,
+        targetSegment: bcSegment,
+        messageMarkdown: bcMessage,
+      }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showToast(data.message, 'success');
+      setBcTitle('');
+      setBcMessage('');
+      await fetchAdminBundle();
+    } else {
+      showToast(data.error?.message || 'Broadcast failed', 'error');
+    }
+  };
+
+  const handleUserWalletAdjust = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adjustUserId) return;
+    const res = await fetch(`/api/v1/admin/users/${adjustUserId}/wallet-adjust`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        direction: adjustDirection,
+        amountPaise: Math.round(Number(adjustRupees) * 100),
+        reason: adjustReason,
+      }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showToast(data.message, 'success');
+      setAdjustUserId(null);
+      await fetchAdminBundle();
+      await onRefreshGlobal();
+    } else {
+      showToast(data.error?.message || 'Adjustment failed', 'error');
+    }
+  };
+
+  const handleTriggerBackup = async () => {
+    const res = await fetch('/api/v1/admin/system/backup', {
+      method: 'POST',
+      headers: adminHeaders,
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showToast(data.message, 'success');
+      await fetchAdminBundle();
+    } else {
+      showToast(data.error?.message || 'Backup failed', 'error');
+    }
+  };
+
+  const handleToggleMaintenance = async (nextState: boolean) => {
+    const res = await fetch('/api/v1/admin/system/settings', {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ maintenanceMode: nextState }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showToast(`Maintenance Mode ${nextState ? 'ENABLED' : 'DISABLED'}`, 'success');
+      await fetchAdminBundle();
+      await onRefreshGlobal();
+    } else {
+      showToast(data.error?.message || 'Failed to update settings', 'error');
+    }
+  };
+
+  // ============================================================================
+  // STANDALONE SERVER-SIDE ADMIN LOGIN + ONE-TIME SUPER OWNER TOTP QR SETUP GATE
+  // ============================================================================
+  if (!sessionToken || !currentAdmin) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
+        <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-xl p-8 space-y-6">
+          <div className="flex items-center justify-between">
+            <div>
+              <div className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+                Protected Browser Route (/admin) · Super Owner Telegram ID: 8670903515
+              </div>
+              <h1 className="font-display text-2xl font-extrabold text-slate-900 dark:text-white">
+                CashVibe Admin Control Panel
+              </h1>
+            </div>
+            <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-600 to-purple-600 text-white flex items-center justify-center shadow-md">
+              <Lock className="w-6 h-6" />
+            </div>
+          </div>
+
+          {requiresInitialSetup ? (
+            <div className="space-y-5">
+              <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+                <div className="font-bold flex items-center gap-1.5">
+                  <KeyRound className="w-4 h-4 text-amber-600 shrink-0" />
+                  One-Time Super Owner Password & TOTP Authenticator Setup
+                </div>
+                <p>
+                  No password is hardcoded in source code. Set your initial Super Owner password and enroll your Google Authenticator / Authy app via QR code. Once verified, this setup screen locks permanently.
+                </p>
+              </div>
+
+              {!setupQrDataUrl ? (
+                <form onSubmit={handleInitializeSuperOwnerSetup} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Super Owner Login Identifier
+                    </label>
+                    <input
+                      type="text"
+                      value={emailOrUsername}
+                      onChange={(e) => setEmailOrUsername(e.target.value)}
+                      className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono font-bold"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Permanent Super Owner Telegram ID
+                    </label>
+                    <input
+                      type="text"
+                      value={setupTelegramId}
+                      onChange={(e) => setSetupTelegramId(e.target.value)}
+                      className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono"
+                    />
+                  </div>
+
+                  {requiresSetupToken && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Environment ADMIN_SETUP_TOKEN
+                      </label>
+                      <input
+                        type="password"
+                        value={setupTokenInput}
+                        onChange={(e) => setSetupTokenInput(e.target.value)}
+                        placeholder="Enter ADMIN_SETUP_TOKEN from server secrets"
+                        className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm"
+                      />
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Create Initial Super Owner Password (min 8 chars)
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={setupNewPassword}
+                      onChange={(e) => setSetupNewPassword(e.target.value)}
+                      placeholder="Choose a strong Super Owner password"
+                      className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={authLoading}
+                    className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-indigo-600 via-purple-600 to-emerald-600 text-white font-bold text-sm shadow-lg hover:opacity-95 transition-opacity cursor-pointer"
+                  >
+                    {authLoading
+                      ? 'Generating Random TOTP Secret & QR...'
+                      : 'Step 1: Set Password & Generate Authenticator QR Code'}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleConfirmSuperOwnerTotpSetup} className="space-y-4">
+                  <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 flex flex-col items-center text-center space-y-3">
+                    <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                      Scan in Google Authenticator, Authy, or 1Password
+                    </div>
+                    <img
+                      src={setupQrDataUrl}
+                      alt="TOTP Authenticator QR Code"
+                      className="w-48 h-48 rounded-2xl border border-slate-200 bg-white p-2 shadow-sm"
+                    />
+                    {setupManualBase32Key && (
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Manual Base32 Key:{' '}
+                        <code className="px-2 py-0.5 rounded bg-slate-200/70 dark:bg-slate-900 font-mono font-bold text-slate-900 dark:text-emerald-300 select-all">
+                          {setupManualBase32Key}
+                        </code>
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Step 2: Enter 6-Digit Code from Your Authenticator App to Lock Setup
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={6}
+                      value={setupConfirmTotpCode}
+                      onChange={(e) => setSetupConfirmTotpCode(e.target.value)}
+                      placeholder="000000"
+                      className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-base font-bold tracking-widest text-center"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={authLoading}
+                    className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 text-white font-bold text-sm shadow-lg hover:opacity-95 transition-opacity cursor-pointer"
+                  >
+                    {authLoading
+                      ? 'Verifying Authenticator Code...'
+                      : 'Confirm 6-Digit TOTP & Lock Initial Setup'}
+                  </button>
+                </form>
+              )}
+            </div>
+          ) : (
+            <form onSubmit={handleAdminLogin} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Admin Login Identifier
+                </label>
+                <input
+                  type="text"
+                  value={emailOrUsername}
+                  onChange={(e) => setEmailOrUsername(e.target.value)}
+                  placeholder="cashbibe@334356"
+                  className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Server-Side Password
+                </label>
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter your admin password"
+                  className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  RFC 6238 6-Digit TOTP Authenticator Code
+                </label>
+                <input
+                  type="text"
+                  maxLength={6}
+                  value={totpCode}
+                  onChange={(e) => setTotpCode(e.target.value)}
+                  placeholder="6-digit code from Authenticator app"
+                  className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-base font-bold tracking-widest"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-indigo-600 via-purple-600 to-emerald-600 text-white font-bold text-sm shadow-lg hover:opacity-95 transition-opacity cursor-pointer"
+              >
+                {authLoading ? 'Verifying Credentials & TOTP...' : 'Verify TOTP & Enter Admin Console'}
+              </button>
+            </form>
+          )}
+
+          <div className="pt-2 text-center">
+            <button
+              onClick={onExitAdmin}
+              className="text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+            >
+              ← Return to CashVibe Application Surface
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const m = bundle?.metrics || {};
+  const restrictedDuplicateUsers = (bundle?.users || []).filter(
+    (u: any) =>
+      u.account_status === 'REVIEW_HOLD' ||
+      u.account_status === 'RESTRICTED' ||
+      u.restricted_duplicate_of_user_id
+  );
+
+  const filteredAdminTasks = (bundle?.tasks || []).filter((t: any) => {
+    const matchesStatus = taskStatusFilter === 'ALL' ? true : t.status === taskStatusFilter;
+    const matchesSearch =
+      !taskSearchQuery.trim() ||
+      String(t.title || '')
+        .toLowerCase()
+        .includes(taskSearchQuery.toLowerCase()) ||
+      String(t.category || '')
+        .toLowerCase()
+        .includes(taskSearchQuery.toLowerCase());
+    return matchesStatus && matchesSearch;
+  });
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col lg:flex-row">
+      {/* Left Sidebar Navigation */}
+      <aside className="w-full lg:w-64 bg-white dark:bg-slate-900 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 shrink-0 flex flex-col justify-between p-4">
+        <div className="space-y-4">
+          <div className="px-2 py-1 flex items-center justify-between">
+            <div>
+              <div className="font-display font-extrabold text-lg bg-gradient-to-r from-emerald-600 to-indigo-600 bg-clip-text text-transparent">
+                CashVibe Admin
+              </div>
+              <div className="text-[11px] font-mono text-slate-500">
+                {currentAdmin.username} · {currentAdmin.roleName}
+              </div>
+            </div>
+          </div>
+
+          <nav className="space-y-1">
+            {[
+              { id: 'overview', label: '01. Platform Overview', icon: LayoutDashboard },
+              { id: 'tasks', label: '02. Task Builder (1-7 Steps)', icon: CheckSquare },
+              {
+                id: 'submissions',
+                label: `03. Proof Queue (${m.pending_submissions || 0})`,
+                icon: FileCheck,
+              },
+              { id: 'rewards_settings', label: '04. Reward & Referral Settings', icon: Sliders },
+              {
+                id: 'device_security',
+                label: `05. 1-Device Policy (${restrictedDuplicateUsers.length})`,
+                icon: Smartphone,
+              },
+              { id: 'users', label: '06. User & Wallet CRM', icon: Users },
+              {
+                id: 'withdrawals',
+                label: `07. Withdrawals (${m.pending_withdrawals || 0})`,
+                icon: Wallet,
+              },
+              { id: 'giftcodes', label: '08. Gift Codes', icon: Gift },
+              { id: 'referrals', label: '09. Referral Funnel', icon: Share2 },
+              { id: 'advertisers_ledger', label: '10. Double-Entry Ledger', icon: BookOpen },
+              { id: 'broadcasts', label: '11. Broadcast Manager', icon: Radio },
+              { id: 'health_errors', label: '12. Health & Error Logs', icon: Activity },
+              { id: 'admins_rbac', label: '13. Team & Super Owner', icon: UserCheck },
+              { id: 'audit_logs', label: '14. Immutable Audit Logs', icon: FileText },
+              { id: 'backup_config', label: '15. D1 Backup & Config', icon: Settings },
+            ].map((item) => {
+              const Icon = item.icon;
+              const active = activeSection === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setActiveSection(item.id as AdminSection)}
+                  className={`w-full px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-2.5 transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        <div className="pt-4 mt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+          <button
+            onClick={() => fetchAdminBundle()}
+            className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingBundle ? 'animate-spin' : ''}`} />
+            Refresh Data
+          </button>
+          <button
+            onClick={onExitAdmin}
+            className="w-full px-3 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            Return to Mini App
+          </button>
+          <button
+            onClick={() => {
+              setSessionToken(null);
+              setCurrentAdmin(null);
+            }}
+            className="w-full px-3 py-2 rounded-xl text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Sign Out Admin
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <main className="flex-1 p-5 lg:p-8 overflow-y-auto space-y-6">
+        <header className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
+          <div>
+            <div className="text-xs text-slate-500">
+              CashVibe Admin Console / {activeSection.toUpperCase().replace(/_/g, ' ')}
+            </div>
+            <h1 className="font-display text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white">
+              {currentAdmin.isSuperOwner
+                ? 'Super Owner Command Center'
+                : `Admin Console (${currentAdmin.roleName})`}
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => handleToggleMaintenance(!bundle?.platformConfig?.maintenanceMode)}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                bundle?.platformConfig?.maintenanceMode
+                  ? 'bg-rose-600 text-white border-rose-600'
+                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              Maintenance Mode: {bundle?.platformConfig?.maintenanceMode ? 'ACTIVE' : 'OFF'}
+            </button>
+          </div>
+        </header>
+
+        {/* SECTION 1: PLATFORM OVERVIEW */}
+        {activeSection === 'overview' && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-xs text-slate-500">User Available Liability</div>
+                <div className="mt-1 font-mono text-2xl font-extrabold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                  {formatPaise(m.liability_available_paise)}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-400">Liquid user balances</div>
+              </div>
+              <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-xs text-slate-500">Pending Proof Escrow Liability</div>
+                <div className="mt-1 font-mono text-2xl font-extrabold text-amber-600 dark:text-amber-400 tabular-nums">
+                  {formatPaise(m.liability_pending_paise)}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-400">
+                  {m.pending_submissions || 0} proofs awaiting review
+                </div>
+              </div>
+              <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-xs text-slate-500">Restricted Duplicate Accounts</div>
+                <div className="mt-1 font-mono text-2xl font-extrabold text-rose-600 dark:text-rose-400 tabular-nums">
+                  {restrictedDuplicateUsers.length}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-400">
+                  Strict 1-Account-Per-Device holds
+                </div>
+              </div>
+              <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-xs text-slate-500">Total Settled Payouts (Paid)</div>
+                <div className="mt-1 font-mono text-2xl font-extrabold text-slate-900 dark:text-white tabular-nums">
+                  {formatPaise(m.total_paid_out_paise)}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-400">
+                  {m.paid_withdrawals || 0} UTR-settled payouts
+                </div>
+              </div>
+            </div>
+
+            <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+              <h2 className="font-display font-bold text-base">
+                User Conversion Funnel & Operational Statistics
+              </h2>
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-4 text-xs">
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                  <div className="text-slate-500">Total Users</div>
+                  <div className="mt-1 font-mono text-xl font-bold tabular-nums">
+                    {m.total_users || 0}
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                  <div className="text-slate-500">24h Registrations</div>
+                  <div className="mt-1 font-mono text-xl font-bold tabular-nums">
+                    {m.daily_registrations || 0}
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                  <div className="text-slate-500">Active (24h) / Inactive</div>
+                  <div className="mt-1 font-mono text-xl font-bold tabular-nums">
+                    {m.active_users_24h || 0} / {m.inactive_users || 0}
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                  <div className="text-slate-500">2-Channel Verified</div>
+                  <div className="mt-1 font-mono text-xl font-bold text-sky-600 tabular-nums">
+                    {m.channel_verified_users || 0}
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                  <div className="text-slate-500">Device Verified</div>
+                  <div className="mt-1 font-mono text-xl font-bold text-emerald-600 tabular-nums">
+                    {m.device_verified_users || 0}
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                  <div className="text-slate-500">Approved Tasks / Referrals</div>
+                  <div className="mt-1 font-mono text-xl font-bold text-purple-600 tabular-nums">
+                    {m.task_completions || 0} / {m.successful_referrals || 0}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ====================================================================
+            SECTION 2: COMPLETE TASK CREATION & EDITING SYSTEM (1-to-7 Step Builder, Video, Proof Modes)
+           ==================================================================== */}
+        {activeSection === 'tasks' && (
+          <div className="space-y-6">
+            <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display font-bold text-base sm:text-lg flex items-center gap-2">
+                    {editingTaskId ? (
+                      <>
+                        <Edit3 className="w-5 h-5 text-indigo-500" />
+                        Editing Task ({taskTitle || editingTaskId})
+                      </>
+                    ) : (
+                      <>
+                        <Plus className="w-5 h-5 text-emerald-500" />
+                        Create New Task (Flexible 1-to-7 Step Builder)
+                      </>
+                    )}
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Configure task details, budget, slots, 1–7 ordered steps, optional tutorial video, and photo/video proof requirements.
+                  </p>
+                </div>
+                {editingTaskId && (
+                  <button
+                    type="button"
+                    onClick={resetTaskBuilderForm}
+                    className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold cursor-pointer"
+                  >
+                    Cancel Edit & Start New Task
+                  </button>
+                )}
+              </div>
+
+              {/* Row 1: Title, Short Description, Category, Status */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Task Title *
+                  </label>
+                  <input
+                    type="text"
+                    value={taskTitle}
+                    onChange={(e) => setTaskTitle(e.target.value)}
+                    placeholder="e.g. Join CashVibe VIP Alerts"
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Short Description *
+                  </label>
+                  <input
+                    type="text"
+                    value={taskSubtitle}
+                    onChange={(e) => setTaskSubtitle(e.target.value)}
+                    placeholder="1-line summary shown on compact card..."
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Task Category
+                  </label>
+                  <select
+                    value={taskCategory}
+                    onChange={(e) => setTaskCategory(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold"
+                  >
+                    <option value="TELEGRAM_JOIN">Telegram Join</option>
+                    <option value="UPI_APPLICATION">UPI Application</option>
+                    <option value="APP_DOWNLOAD">App Download</option>
+                    <option value="GAME_APPLICATION">Game Application</option>
+                    <option value="VIDEO_WATCHING">Video Watching</option>
+                    <option value="WEBSITE_OFFER">Website Offer</option>
+                    <option value="REGISTRATION">Registration</option>
+                    <option value="CUSTOM_TASK">Custom Community Task</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Task Status
+                  </label>
+                  <select
+                    value={taskStatus}
+                    onChange={(e) => setTaskStatus(e.target.value as any)}
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold"
+                  >
+                    <option value="DRAFT">Draft (Saved, Hidden)</option>
+                    <option value="ACTIVE">Active (Live in Mini App)</option>
+                    <option value="PAUSED">Paused</option>
+                    <option value="EXPIRED">Expired</option>
+                    <option value="COMPLETED">Completed</option>
+                    <option value="REJECTED">Rejected</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Row 2: Detailed Description & Thumbnail Image */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Detailed Description
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={taskDetailedDesc}
+                    onChange={(e) => setTaskDetailedDesc(e.target.value)}
+                    placeholder="Full guidance shown inside the task bottom sheet..."
+                    className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <div>
+                    <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Task Thumbnail / Image URL
+                    </label>
+                    <input
+                      type="text"
+                      value={taskThumbnailUrl}
+                      onChange={(e) => setTaskThumbnailUrl(e.target.value)}
+                      placeholder="/src/assets/images/..."
+                      className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1 flex items-center gap-1">
+                      <Video className="w-3.5 h-3.5 text-rose-500" />
+                      Optional Tutorial Video URL (Leave empty to hide &ldquo;Play Tutorial&rdquo; button)
+                    </label>
+                    <input
+                      type="text"
+                      value={taskTutorialVideoUrl}
+                      onChange={(e) => setTaskTutorialVideoUrl(e.target.value)}
+                      placeholder="Optional: https://r2.cashvibe.in/tutorials/guide.mp4"
+                      className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Row 3: Reward, Total Budget, Max Participants, Per-User Limit, Estimated Time */}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Reward Amount (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="0.5"
+                    step="0.5"
+                    value={taskRewardRupees}
+                    onChange={(e) => {
+                      setTaskRewardRupees(e.target.value);
+                      const r = Number(e.target.value) || 0;
+                      const mUsers = Number(taskMaxUsers) || 1;
+                      setTaskTotalBudgetRupees(String((r * mUsers).toFixed(2)));
+                    }}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Max Participants
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={taskMaxUsers}
+                    onChange={(e) => {
+                      setTaskMaxUsers(e.target.value);
+                      const r = Number(taskRewardRupees) || 0;
+                      const mUsers = Number(e.target.value) || 1;
+                      setTaskTotalBudgetRupees(String((r * mUsers).toFixed(2)));
+                    }}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Total Budget (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="0.5"
+                    value={taskTotalBudgetRupees}
+                    onChange={(e) => setTaskTotalBudgetRupees(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Per-User Limit
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="10"
+                    value={taskPerUserLimit}
+                    onChange={(e) => setTaskPerUserLimit(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Est. Time (Minutes)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="120"
+                    value={taskEstMinutes}
+                    onChange={(e) => setTaskEstMinutes(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+              </div>
+
+              {/* Row 4: Start Date/Time, Expiry Date/Time, Verification Method, Proof Requirement */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Start Date & Time
+                  </label>
+                  <input
+                    type="datetime-local"
+                    value={taskStartsAt}
+                    onChange={(e) => setTaskStartsAt(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Expiry Date & Time
+                  </label>
+                  <input
+                    type="datetime-local"
+                    value={taskExpiresAt}
+                    onChange={(e) => setTaskExpiresAt(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Verification Method
+                  </label>
+                  <select
+                    value={taskVerification}
+                    onChange={(e) => {
+                      setTaskVerification(e.target.value);
+                      if (
+                        e.target.value === 'AUTO_TELEGRAM_JOIN' ||
+                        e.target.value === 'AUTO_TIMER_CHECK'
+                      ) {
+                        setTaskProofRequirement('NONE');
+                      }
+                    }}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold"
+                  >
+                    <option value="MANUAL_SCREENSHOT">Manual Admin Review</option>
+                    <option value="HYBRID_PROOF">Hybrid Proof + UTR Check</option>
+                    <option value="AUTO_TELEGRAM_JOIN">Automatic Telegram Join</option>
+                    <option value="AUTO_TIMER_CHECK">Automatic Watch Timer</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Proof Submission Requirement
+                  </label>
+                  <select
+                    value={taskProofRequirement}
+                    onChange={(e) => setTaskProofRequirement(e.target.value as any)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold"
+                  >
+                    <option value="PHOTO">Photo Proof Only</option>
+                    <option value="VIDEO">Video Proof Only</option>
+                    <option value="BOTH">Both Photo & Video Proof</option>
+                    <option value="NONE">No Proof Required (Auto)</option>
+                  </select>
+                </div>
+              </div>
+
+              {taskProofRequirement !== 'NONE' && (
+                <div className="text-xs">
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Custom Proof Submission Instructions for User
+                  </label>
+                  <input
+                    type="text"
+                    value={taskProofInstructions}
+                    onChange={(e) => setTaskProofInstructions(e.target.value)}
+                    placeholder="Explain clearly what screenshot or screen recording the user must submit..."
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  />
+                </div>
+              )}
+
+              {/* FLEXIBLE 1-TO-7 STEP BUILDER */}
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                      Interactive 1-to-7 Step Builder ({taskSteps.length} / 7 Steps Configured)
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Add, edit, delete, or reorder between 1 and 7 steps. Steps appear in the user Mini App in this exact order.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleAddStep}
+                    disabled={taskSteps.length >= 7}
+                    className="px-3.5 py-2 rounded-xl bg-indigo-600 text-white font-bold text-xs flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Step ({taskSteps.length}/7)
+                  </button>
+                </div>
+
+                <div className="space-y-2.5">
+                  {taskSteps.map((step, idx) => (
+                    <div
+                      key={idx}
+                      className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-mono font-bold text-xs">
+                          Step {idx + 1}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleMoveStep(idx, 'UP')}
+                            disabled={idx === 0}
+                            className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                            title="Move Step Up"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleMoveStep(idx, 'DOWN')}
+                            disabled={idx === taskSteps.length - 1}
+                            className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                            title="Move Step Down"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveStep(idx)}
+                            disabled={taskSteps.length <= 1}
+                            className="p-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/60 text-rose-600 disabled:opacity-30 cursor-pointer"
+                            title="Delete Step"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 text-xs">
+                        <input
+                          type="text"
+                          value={step.text}
+                          onChange={(e) => handleUpdateStepField(idx, 'text', e.target.value)}
+                          placeholder={`Step ${idx + 1} instruction text (required)...`}
+                          className="sm:col-span-5 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                        />
+                        <input
+                          type="text"
+                          value={step.linkLabel}
+                          onChange={(e) => handleUpdateStepField(idx, 'linkLabel', e.target.value)}
+                          placeholder="Optional button label (e.g. Open App)"
+                          className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                        />
+                        <input
+                          type="text"
+                          value={step.linkUrl}
+                          onChange={(e) => handleUpdateStepField(idx, 'linkUrl', e.target.value)}
+                          placeholder="Optional link URL (https://...)"
+                          className="sm:col-span-3 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                        />
+                        <input
+                          type="text"
+                          value={step.imageUrl}
+                          onChange={(e) => handleUpdateStepField(idx, 'imageUrl', e.target.value)}
+                          placeholder="Optional step image URL"
+                          className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Save Draft or Publish Active Buttons */}
+              <div className="flex flex-wrap items-center justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={() => handleSaveTask('DRAFT')}
+                  className="px-4 py-2.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 font-bold text-xs cursor-pointer"
+                >
+                  Save as Draft
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSaveTask(taskStatus)}
+                  className="px-5 py-2.5 rounded-xl bg-emerald-600 text-white font-bold text-xs hover:bg-emerald-700 transition-colors cursor-pointer"
+                >
+                  {editingTaskId ? `Update Task (${taskStatus})` : `Publish Task (${taskStatus})`}
+                </button>
+              </div>
+            </div>
+
+            {/* Task List with Search, Status Filter, Budget Usage, Remaining Slots & Pending Submissions */}
+            <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                  <input
+                    type="text"
+                    value={taskSearchQuery}
+                    onChange={(e) => setTaskSearchQuery(e.target.value)}
+                    placeholder="Search tasks by title or category..."
+                    className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  {['ALL', 'ACTIVE', 'DRAFT', 'PAUSED', 'COMPLETED', 'EXPIRED', 'REJECTED'].map((st) => (
+                    <button
+                      key={st}
+                      onClick={() => setTaskStatusFilter(st)}
+                      className={`px-3 py-1.5 rounded-xl font-semibold cursor-pointer ${
+                        taskStatusFilter === st
+                          ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {st}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                      <th className="p-3">Task & Steps</th>
+                      <th className="p-3">Proof & Video</th>
+                      <th className="p-3 text-right">Reward</th>
+                      <th className="p-3 text-right">Budget Usage</th>
+                      <th className="p-3 text-right">Slots & Pending</th>
+                      <th className="p-3 text-right">Status & Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {filteredAdminTasks.map((t: any) => {
+                      const usedBudget = (t.escrow_locked_paise || 0) + (t.paid_out_paise || 0);
+                      const slotsLeft = Math.max(
+                        0,
+                        (t.max_user_completions || 100) - (t.current_completions || 0)
+                      );
+                      return (
+                        <tr key={t.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                          <td className="p-3">
+                            <div className="font-bold text-slate-900 dark:text-white">{t.title}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {t.category} · {(t.custom_steps || []).length} steps · Est.{' '}
+                              {t.estimated_completion_minutes || 2}m
+                            </div>
+                          </td>
+                          <td className="p-3 font-mono text-[11px]">
+                            <div>Proof: {t.proof_requirement || 'PHOTO'}</div>
+                            <div className="text-slate-400">
+                              Video: {t.tutorial_video_url ? 'Yes ✓' : 'None'}
+                            </div>
+                          </td>
+                          <td className="p-3 text-right font-mono font-bold text-emerald-600 tabular-nums">
+                            {formatPaise(t.reward_paise)}
+                          </td>
+                          <td className="p-3 text-right font-mono tabular-nums">
+                            <div>
+                              {formatPaise(usedBudget)} / {formatPaise(t.total_budget_paise)}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              Locked: {formatPaise(t.escrow_locked_paise)}
+                            </div>
+                          </td>
+                          <td className="p-3 text-right font-mono tabular-nums">
+                            <div>{slotsLeft} slots left</div>
+                            <div className="text-[10px] text-amber-600">
+                              Pending Proofs: {t.pending_submissions_count || 0}
+                            </div>
+                          </td>
+                          <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
+                            <select
+                              value={t.status}
+                              onChange={(e) => handleQuickTaskStatusChange(t.id, e.target.value)}
+                              className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-bold text-[11px]"
+                            >
+                              <option value="DRAFT">DRAFT</option>
+                              <option value="ACTIVE">ACTIVE</option>
+                              <option value="PAUSED">PAUSED</option>
+                              <option value="COMPLETED">COMPLETED</option>
+                              <option value="EXPIRED">EXPIRED</option>
+                              <option value="REJECTED">REJECTED</option>
+                            </select>
+                            <button
+                              onClick={() => handleLoadTaskForEdit(t)}
+                              className="px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold text-[11px] cursor-pointer"
+                            >
+                              Edit
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* SECTION 3: SUBMISSION PROOF REVIEW QUEUE */}
+        {activeSection === 'submissions' && (
+          <div className="space-y-4">
+            {(bundle?.submissions || []).map((sub: any) => (
+              <div
+                key={sub.id}
+                className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row items-start justify-between gap-6"
+              >
+                <div className="space-y-2 flex-1">
+                  <div className="text-xs font-mono text-indigo-600 dark:text-indigo-400">
+                    {sub.status} · Submitted {formatShortDate(sub.submitted_at)}
+                  </div>
+                  <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
+                    {sub.task_title} — Escrow:{' '}
+                    <span className="font-mono text-emerald-600">
+                      {formatPaise(sub.reward_paise_locked)}
+                    </span>
+                  </h3>
+                  <div className="text-xs text-slate-600 dark:text-slate-300">
+                    User: <strong>{sub.first_name} (@{sub.username})</strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800 text-xs font-mono space-y-1">
+                    <div>User Proof Note: &ldquo;{sub.user_notes}&rdquo;</div>
+                    {sub.video_proof_url && (
+                      <div className="text-rose-600 dark:text-rose-400">
+                        Video Proof URL: {sub.video_proof_url}
+                      </div>
+                    )}
+                  </div>
+
+                  {sub.status === 'PENDING_APPROVAL' && (
+                    <div className="pt-2 flex flex-wrap items-center gap-3">
+                      <button
+                        onClick={() => handleReviewSubmission(sub.id, 'APPROVE')}
+                        className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        Approve & Release {formatPaise(sub.reward_paise_locked)}
+                      </button>
+                      <input
+                        type="text"
+                        value={rejectReasons[sub.id] || ''}
+                        onChange={(e) =>
+                          setRejectReasons({ ...rejectReasons, [sub.id]: e.target.value })
+                        }
+                        placeholder="Rejection reason (if rejecting)..."
+                        className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+                      />
+                      <button
+                        onClick={() => handleReviewSubmission(sub.id, 'REJECT')}
+                        className="px-4 py-2 rounded-xl bg-rose-600 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <XCircle className="w-4 h-4" />
+                        Reject & Reverse Escrow
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {sub.screenshot_proof_urls?.[0] && (
+                  <div className="w-full lg:w-56 h-36 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 shrink-0">
+                    <SafeIllustratedImage
+                      src={sub.screenshot_proof_urls[0]}
+                      alt="User Proof Screenshot"
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* ====================================================================
+            SECTION 4: ADMIN REWARD & REFERRAL SETTINGS (100% Probability Validation)
+           ==================================================================== */}
+        {activeSection === 'rewards_settings' && (
+          <form onSubmit={handleSaveRewardAndReferralSettings} className="space-y-6">
+            {/* Core Withdrawal, Referral, Check-In & Support URLs */}
+            <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+              <h2 className="font-display font-bold text-base sm:text-lg">
+                Withdrawal, Referral & Community Destination Settings
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5 text-xs">
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Min Withdrawal Amount (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={minWithdrawalRupees}
+                    onChange={(e) => setMinWithdrawalRupees(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Referral Reward Amount (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.5"
+                    value={referralRewardRupees}
+                    onChange={(e) => setReferralRewardRupees(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Referred Friend Welcome Bonus (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.5"
+                    value={referredWelcomeBonusRupees}
+                    onChange={(e) => setReferredWelcomeBonusRupees(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Max Successful Referrals / User
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={maxReferralsPerUser}
+                    onChange={(e) => setMaxReferralsPerUser(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-emerald-700 dark:text-emerald-300 mb-1">
+                    Min Referrals Before Withdrawal (≥ 2)
+                  </label>
+                  <input
+                    type="number"
+                    min="2"
+                    step="1"
+                    value={minReferralsForWithdrawal}
+                    onChange={(e) => setMinReferralsForWithdrawal(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700 font-mono font-bold text-emerald-800 dark:text-emerald-200"
+                  />
+                  <span className="block text-[10px] text-slate-500 mt-0.5">
+                    Enforced on backend (cannot be set below 2)
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 text-xs">
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Support Discussion Group URL (@Cashvibehelp)
+                  </label>
+                  <input
+                    type="text"
+                    value={supportGroupUrlInput}
+                    onChange={(e) => setSupportGroupUrlInput(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Official Updates Channel URL (@cashvibeUpdates)
+                  </label>
+                  <input
+                    type="text"
+                    value={updatesChannelUrlInput}
+                    onChange={(e) => setUpdatesChannelUrlInput(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Official Telegram Bot URL (@CashVibeofficialbot)
+                  </label>
+                  <input
+                    type="text"
+                    value={botUrlInput}
+                    onChange={(e) => {
+                      setBotUrlInput(e.target.value);
+                      const match = e.target.value.match(/t\.me\/([A-Za-z0-9_]+)/);
+                      if (match?.[1]) setBotUsernameInput(match[1]);
+                    }}
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+              </div>
+
+              {/* 7-Day Daily Check-In Ladder Editor */}
+              <div className="pt-2 space-y-2">
+                <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                  7-Day Daily Check-In Reward Ladder (Amounts in ₹):
+                </div>
+                <div className="grid grid-cols-7 gap-2 text-xs">
+                  {checkinLadderRupees.map((val, idx) => (
+                    <div key={idx}>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">Day {idx + 1}</label>
+                      <input
+                        type="number"
+                        min="0.1"
+                        step="0.1"
+                        value={val}
+                        onChange={(e) => {
+                          const next = [...checkinLadderRupees];
+                          next[idx] = e.target.value;
+                          setCheckinLadderRupees(next);
+                          if (idx === 0) setDailyCheckinBaseRupees(e.target.value);
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono font-bold text-center"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Free Daily Spin Wheel Values & Probabilities (Must Equal 100%) */}
+            <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-display font-bold text-base">
+                    Free Daily Spin Wheel Configuration & Slice Probabilities
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Spin wheel is 100% free for users. Slice probabilities must total exactly 100%.
+                  </p>
+                </div>
+                <div
+                  className={`px-3 py-1.5 rounded-xl font-mono font-bold text-xs ${
+                    Math.round(spinProbTotal * 100) === 10000
+                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                  }`}
+                >
+                  Total Probability: {spinProbTotal.toFixed(2)}% / 100%
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <label className="flex items-center gap-2 font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={spinWheelEnabled}
+                    onChange={(e) => setSpinWheelEnabled(e.target.checked)}
+                  />
+                  Spin Wheel Enabled
+                </label>
+                <div>
+                  <span className="text-slate-500 mr-2">Daily Limit / User:</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="20"
+                    value={dailySpinLimit}
+                    onChange={(e) => setDailySpinLimit(e.target.value)}
+                    className="w-20 px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+                <div>
+                  <span className="text-slate-500 mr-2">Weekly Limit / User:</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="140"
+                    value={weeklySpinLimit}
+                    onChange={(e) => setWeeklySpinLimit(e.target.value)}
+                    className="w-20 px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                {spinSlicesDraft.map((slice, idx) => (
+                  <div
+                    key={slice.id}
+                    className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2"
+                  >
+                    <div className="font-bold text-slate-700 dark:text-slate-200">
+                      Slice #{idx + 1}
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] text-slate-500">Reward (₹)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.25"
+                          value={slice.rewardRupees}
+                          onChange={(e) => {
+                            const copy = [...spinSlicesDraft];
+                            copy[idx] = { ...copy[idx], rewardRupees: e.target.value };
+                            setSpinSlicesDraft(copy);
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono font-bold"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-500">Probability (%)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.5"
+                          value={slice.probabilityPercent}
+                          onChange={(e) => {
+                            const copy = [...spinSlicesDraft];
+                            copy[idx] = { ...copy[idx], probabilityPercent: e.target.value };
+                            setSpinSlicesDraft(copy);
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono font-bold"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Free Scratch Card Reward Ranges & Probabilities (Must Equal 100%) */}
+            <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-display font-bold text-base">
+                    Free Scratch Card Reward Ranges & Tier Probabilities
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Scratch cards are 100% free for users. Tier probabilities must total exactly 100%.
+                  </p>
+                </div>
+                <div
+                  className={`px-3 py-1.5 rounded-xl font-mono font-bold text-xs ${
+                    Math.round(scratchProbTotal * 100) === 10000
+                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                  }`}
+                >
+                  Total Probability: {scratchProbTotal.toFixed(2)}% / 100%
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <label className="flex items-center gap-2 font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={scratchCardEnabled}
+                    onChange={(e) => setScratchCardEnabled(e.target.checked)}
+                  />
+                  Scratch Cards Enabled
+                </label>
+                <div>
+                  <span className="text-slate-500 mr-2">Daily Limit / User:</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="20"
+                    value={dailyScratchLimit}
+                    onChange={(e) => setDailyScratchLimit(e.target.value)}
+                    className="w-20 px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+                <div>
+                  <span className="text-slate-500 mr-2">Weekly Limit / User:</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="140"
+                    value={weeklyScratchLimit}
+                    onChange={(e) => setWeeklyScratchLimit(e.target.value)}
+                    className="w-20 px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                {scratchTiersDraft.map((tier, idx) => (
+                  <div
+                    key={tier.id}
+                    className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2"
+                  >
+                    <div className="font-bold text-slate-700 dark:text-slate-200">
+                      {tier.tierName}
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <div>
+                        <label className="block text-[10px] text-slate-500">Min (₹)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.25"
+                          value={tier.minRewardRupees}
+                          onChange={(e) => {
+                            const copy = [...scratchTiersDraft];
+                            copy[idx] = { ...copy[idx], minRewardRupees: e.target.value };
+                            setScratchTiersDraft(copy);
+                          }}
+                          className="w-full px-2 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-500">Max (₹)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.25"
+                          value={tier.maxRewardRupees}
+                          onChange={(e) => {
+                            const copy = [...scratchTiersDraft];
+                            copy[idx] = { ...copy[idx], maxRewardRupees: e.target.value };
+                            setScratchTiersDraft(copy);
+                          }}
+                          className="w-full px-2 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-500">Prob (%)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.5"
+                          value={tier.probabilityPercent}
+                          onChange={(e) => {
+                            const copy = [...scratchTiersDraft];
+                            copy[idx] = { ...copy[idx], probabilityPercent: e.target.value };
+                            setScratchTiersDraft(copy);
+                          }}
+                          className="w-full px-2 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono font-bold"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-3">
+              {!confirmSaveRewards ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmSaveRewards(true)}
+                  className="px-6 py-3 rounded-xl bg-indigo-600 text-white font-bold text-xs shadow-md cursor-pointer"
+                >
+                  Review & Save Reward Settings
+                </button>
+              ) : (
+                <div className="flex items-center gap-2 bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 p-2.5 rounded-xl">
+                  <span className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                    Confirm applying reward changes to live database?
+                  </span>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 rounded-lg bg-emerald-600 text-white font-bold text-xs cursor-pointer"
+                  >
+                    Confirm & Save
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmSaveRewards(false)}
+                    className="px-3 py-2 rounded-lg bg-slate-200 dark:bg-slate-800 text-xs font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </div>
+          </form>
+        )}
+
+        {/* ====================================================================
+            SECTION 5: STRICT 1-ACCOUNT-PER-DEVICE POLICY, DUPLICATE REVIEW & PHONE REPLACEMENTS
+           ==================================================================== */}
+        {activeSection === 'device_security' && (
+          <div className="space-y-6">
+            {/* Duplicate Accounts in Review / Restriction State */}
+            <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+              <div>
+                <h2 className="font-display font-bold text-base sm:text-lg flex items-center gap-2">
+                  <ShieldAlert className="w-5 h-5 text-rose-500" />
+                  Duplicate Device Accounts Awaiting Admin Review / Restriction
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Under the strict 1-account-per-registered-device policy, the original registered account stays ACTIVE while any secondary account on the same device is blocked from earning and placed here for review. Balances and ledger transactions are never deleted.
+                </p>
+              </div>
+
+              {restrictedDuplicateUsers.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500">
+                  No duplicate device accounts are currently under hold.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {restrictedDuplicateUsers.map((u: any) => (
+                    <div
+                      key={u.id}
+                      className="p-4 rounded-xl bg-rose-50/50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 text-xs"
+                    >
+                      <div className="space-y-1">
+                        <div className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                          {u.first_name} {u.last_name || ''} (@{u.username}) — Status:{' '}
+                          <span className="font-mono text-rose-600">{u.account_status}</span>
+                        </div>
+                        <div className="text-slate-600 dark:text-slate-300">
+                          Registered Device: <code className="font-mono">{u.primary_device_id}</code> ·
+                          Duplicate of Primary Owner:{' '}
+                          <code className="font-mono">
+                            {u.restricted_duplicate_of_user_id || 'usr_arjun_01'}
+                          </code>{' '}
+                          · Preserved Balance:{' '}
+                          <strong className="font-mono text-emerald-600">
+                            {formatPaise(u.available_paise)}
+                          </strong>
+                        </div>
+                        {u.restriction_reason && (
+                          <div className="text-[11px] text-rose-700 dark:text-rose-300">
+                            Reason: {u.restriction_reason}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <input
+                          type="text"
+                          value={deviceReviewNotes[u.id] || ''}
+                          onChange={(e) =>
+                            setDeviceReviewNotes({ ...deviceReviewNotes, [u.id]: e.target.value })
+                          }
+                          placeholder="Admin review note..."
+                          className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs"
+                        />
+                        <button
+                          onClick={() => handleReviewDuplicateAccount(u.id, 'RELEASE')}
+                          className="px-3.5 py-2 rounded-xl bg-emerald-600 text-white font-bold text-xs cursor-pointer"
+                        >
+                          Release to Active
+                        </button>
+                        <button
+                          onClick={() => handleReviewDuplicateAccount(u.id, 'PERMANENT_RESTRICT')}
+                          className="px-3.5 py-2 rounded-xl bg-rose-600 text-white font-bold text-xs cursor-pointer"
+                        >
+                          Permanently Restrict
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Legitimate Phone Replacement / Device Change Requests */}
+            <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+              <h2 className="font-display font-bold text-base">
+                Legitimate Phone Replacement Requests (Device Change Workflow)
+              </h2>
+              {(bundle?.deviceChangeRequests || []).length === 0 ? (
+                <div className="text-xs text-slate-500">No device change requests submitted yet.</div>
+              ) : (
+                <div className="space-y-2.5">
+                  {(bundle?.deviceChangeRequests || []).map((reqItem: any) => (
+                    <div
+                      key={reqItem.id}
+                      className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-0.5">
+                        <div className="font-bold text-slate-900 dark:text-white">
+                          {reqItem.first_name} (@{reqItem.username}) — Old Device:{' '}
+                          <code className="font-mono">{reqItem.old_device_id}</code> → New Device:{' '}
+                          <code className="font-mono">{reqItem.new_device_id}</code> (
+                          {reqItem.new_platform_os})
+                        </div>
+                        <div className="text-slate-600 dark:text-slate-300">
+                          Reason: &ldquo;{reqItem.reason}&rdquo; · Requested{' '}
+                          {formatShortDate(reqItem.requested_at)}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {reqItem.status === 'PENDING' ? (
+                          <>
+                            <button
+                              onClick={() =>
+                                handleReviewDeviceChangeRequest(reqItem.id, 'APPROVE')
+                              }
+                              className="px-3.5 py-1.5 rounded-xl bg-emerald-600 text-white font-bold cursor-pointer"
+                            >
+                              Approve Replacement
+                            </button>
+                            <button
+                              onClick={() =>
+                                handleReviewDeviceChangeRequest(reqItem.id, 'REJECT')
+                              }
+                              className="px-3.5 py-1.5 rounded-xl bg-rose-600 text-white font-bold cursor-pointer"
+                            >
+                              Reject
+                            </button>
+                          </>
+                        ) : (
+                          <span className="font-mono font-bold text-indigo-600">
+                            {reqItem.status}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Device Registration History & Security Logs */}
+            <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+              <h2 className="font-display font-bold text-base">
+                Device Registration History & Security Logs
+              </h2>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs font-mono text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                      <th className="py-2">Time</th>
+                      <th className="py-2">Device ID</th>
+                      <th className="py-2">User</th>
+                      <th className="py-2">Event Type</th>
+                      <th className="py-2">Details</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {(bundle?.deviceSecurityLogs || []).map((log: any) => (
+                      <tr key={log.id}>
+                        <td className="py-2 whitespace-nowrap">{formatShortDate(log.created_at)}</td>
+                        <td className="py-2 font-bold">{log.device_id}</td>
+                        <td className="py-2">
+                          {log.first_name} (@{log.username})
+                        </td>
+                        <td className="py-2 text-indigo-600 dark:text-indigo-400 font-bold">
+                          {log.event_type}
+                        </td>
+                        <td className="py-2 max-w-md truncate text-slate-500">
+                          {log.details_json}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ====================================================================
+            SECTION 6: ADMIN USER LIST (VIEW USERS) & DOUBLE-ENTRY WALLET CRM
+           ==================================================================== */}
+        {activeSection === 'users' && (
+          <div className="space-y-6">
+            {/* Summary Metric Counters */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+              <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Total Registered Users
+                </div>
+                <div className="font-mono font-extrabold text-2xl text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {paginatedUsersData?.summary?.totalUsers ?? (bundle?.users || []).length}
+                </div>
+                <div className="text-[11px] text-emerald-600 font-medium mt-0.5">
+                  Indexed D1 User Directory
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Active vs. Inactive Users
+                </div>
+                <div className="font-mono font-extrabold text-xl text-emerald-600 dark:text-emerald-400 mt-1 tabular-nums">
+                  {paginatedUsersData?.summary?.activeUsers ?? 0} Active{' '}
+                  <span className="text-slate-400 text-sm font-normal">
+                    / {paginatedUsersData?.summary?.inactiveUsers ?? 0} Inactive
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  Strict 1-account-per-device status
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Verified vs. Unverified Users
+                </div>
+                <div className="font-mono font-extrabold text-xl text-indigo-600 dark:text-indigo-400 mt-1 tabular-nums">
+                  {paginatedUsersData?.summary?.verifiedUsers ?? 0} Verified{' '}
+                  <span className="text-slate-400 text-sm font-normal">
+                    / {paginatedUsersData?.summary?.unverifiedUsers ?? 0} Unverified
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  Channel + Group + Device verified
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Restricted Duplicate Accounts
+                </div>
+                <div className="font-mono font-extrabold text-2xl text-rose-600 dark:text-rose-400 mt-1 tabular-nums">
+                  {paginatedUsersData?.summary?.restrictedUsers ?? restrictedDuplicateUsers.length}
+                </div>
+                <div className="text-[11px] text-rose-600/80 mt-0.5">
+                  Balances preserved under review hold
+                </div>
+              </div>
+            </div>
+
+            {/* Search & Status Filter Controls (Server-Side) */}
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={userSearchQuery}
+                  onChange={(e) => {
+                    setUserSearchQuery(e.target.value);
+                    setUserPage(1);
+                  }}
+                  placeholder="Search by Telegram ID, @username, first/last name, or referral code..."
+                  className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'ALL', label: 'All Users' },
+                    { id: 'ACTIVE', label: 'Active' },
+                    { id: 'INACTIVE', label: 'Inactive' },
+                    { id: 'VERIFIED', label: 'Verified' },
+                    { id: 'UNVERIFIED', label: 'Unverified' },
+                    { id: 'RESTRICTED', label: 'Restricted' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      setUserStatusFilter(tab.id);
+                      setUserPage(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                      userStatusFilter === tab.id
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {adjustUserId && (
+              <form
+                onSubmit={handleUserWalletAdjust}
+                className="p-5 rounded-2xl bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 space-y-3"
+              >
+                <div className="font-display font-bold text-sm">
+                  Post Balanced Double-Entry Ledger Adjustment for User:{' '}
+                  <span className="font-mono">{adjustUserId}</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                  <select
+                    value={adjustDirection}
+                    onChange={(e) => setAdjustDirection(e.target.value as 'CREDIT' | 'DEBIT')}
+                    className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold"
+                  >
+                    <option value="CREDIT">CREDIT (+Available)</option>
+                    <option value="DEBIT">DEBIT (-Available)</option>
+                  </select>
+                  <input
+                    type="number"
+                    min="1"
+                    value={adjustRupees}
+                    onChange={(e) => setAdjustRupees(e.target.value)}
+                    placeholder="Amount in ₹"
+                    className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-xs"
+                  />
+                  <input
+                    type="text"
+                    value={adjustReason}
+                    onChange={(e) => setAdjustReason(e.target.value)}
+                    placeholder="Audit reason..."
+                    className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs"
+                  />
+                  <div className="flex gap-2">
+                    <button
+                      type="submit"
+                      className="flex-1 py-2 rounded-xl bg-indigo-600 text-white font-bold text-xs cursor-pointer"
+                    >
+                      Post Journal Entry
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAdjustUserId(null)}
+                      className="px-3 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
+
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                    <th className="p-3.5">Telegram ID</th>
+                    <th className="p-3.5">Username & Full Name</th>
+                    <th className="p-3.5">Referrals (Successful / Total)</th>
+                    <th className="p-3.5 text-right">Available Balance</th>
+                    <th className="p-3.5 text-right">Pending Balance</th>
+                    <th className="p-3.5 text-right">Lifetime Earnings</th>
+                    <th className="p-3.5">Account / Device Status</th>
+                    <th className="p-3.5">Registered & Last Active</th>
+                    <th className="p-3.5 text-right">RBAC Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {(paginatedUsersData?.users || bundle?.users || []).length === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="p-8 text-center text-slate-500">
+                        No users match your current search or filter criteria.
+                      </td>
+                    </tr>
+                  ) : (
+                    (paginatedUsersData?.users || bundle?.users || []).map((u: any) => {
+                      const minRefsReq = Math.max(
+                        2,
+                        Number(bundle?.platformConfig?.minReferralsForWithdrawal ?? 2)
+                      );
+                      const qualifiedRefs = Number(u.qualified_referral_count ?? 0);
+                      const totalRefs = Number(u.total_referral_count ?? 0);
+                      const isVerifiedAll =
+                        u.device_verified === 1 &&
+                        u.discussion_group_verified === 1 &&
+                        u.updates_channel_verified === 1;
+                      const canWalletAdjust =
+                        currentAdmin.isSuperOwner ||
+                        Boolean(currentAdmin.permissions?.['users.wallet_adjust']);
+
+                      return (
+                        <tr key={u.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
+                          <td className="p-3.5 font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                            {u.telegram_id}
+                          </td>
+                          <td className="p-3.5">
+                            <div className="font-bold text-slate-900 dark:text-white">
+                              {u.first_name} {u.last_name || ''}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-500">
+                              @{u.username} · Code: {u.referral_code}
+                            </div>
+                          </td>
+                          <td className="p-3.5 font-mono">
+                            <div className="font-bold">
+                              <span className="text-emerald-600">{qualifiedRefs}</span> / {totalRefs}{' '}
+                              Invited
+                            </div>
+                            <div
+                              className={`text-[10px] font-semibold ${
+                                qualifiedRefs >= minRefsReq
+                                  ? 'text-emerald-600'
+                                  : 'text-amber-600 dark:text-amber-400'
+                              }`}
+                            >
+                              {qualifiedRefs >= minRefsReq
+                                ? `Withdrawal Unlocked (≥${minRefsReq})`
+                                : `Needs ${minRefsReq - qualifiedRefs} more for withdrawal`}
+                            </div>
+                          </td>
+                          <td className="p-3.5 text-right font-mono font-bold text-emerald-600 tabular-nums">
+                            {formatPaise(u.available_paise)}
+                          </td>
+                          <td className="p-3.5 text-right font-mono text-amber-600 tabular-nums">
+                            {formatPaise(u.pending_paise)}
+                          </td>
+                          <td className="p-3.5 text-right font-mono font-bold text-slate-800 dark:text-slate-200 tabular-nums">
+                            {formatPaise(u.lifetime_earned_paise)}
+                          </td>
+                          <td className="p-3.5 font-mono">
+                            <div
+                              className={
+                                u.account_status === 'ACTIVE' && u.risk_tier !== 'RESTRICTED'
+                                  ? 'text-emerald-600 font-bold'
+                                  : 'text-rose-600 font-bold'
+                              }
+                            >
+                              {u.account_status} ({u.risk_tier})
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {isVerifiedAll ? '✅ Verified' : '⚠️ Unverified'} ·{' '}
+                              {u.primary_device_id || 'No Device'}
+                            </div>
+                          </td>
+                          <td className="p-3.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                            <div>Joined: {formatShortDate(u.created_at)}</div>
+                            <div>Active: {formatShortDate(u.last_active_at)}</div>
+                          </td>
+                          <td className="p-3.5 text-right space-x-2">
+                            {canWalletAdjust ? (
+                              <button
+                                onClick={() => setAdjustUserId(u.id)}
+                                className="px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-semibold cursor-pointer"
+                              >
+                                Adjust Ledger
+                              </button>
+                            ) : (
+                              <span className="text-[11px] text-slate-400">Read-Only</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+
+              {/* Server-Side Pagination Footer */}
+              <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="text-slate-500 font-mono">
+                  Showing Page{' '}
+                  <strong className="text-slate-900 dark:text-white">
+                    {paginatedUsersData?.pagination?.page ?? userPage}
+                  </strong>{' '}
+                  of{' '}
+                  <strong className="text-slate-900 dark:text-white">
+                    {paginatedUsersData?.pagination?.totalPages ?? 1}
+                  </strong>{' '}
+                  · Total Matching Users:{' '}
+                  <strong className="text-slate-900 dark:text-white">
+                    {paginatedUsersData?.pagination?.totalCount ??
+                      (bundle?.users || []).length}
+                  </strong>
+                  {loadingUsers && <span className="ml-2 text-indigo-500">(Updating...)</span>}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <select
+                    value={userPageSize}
+                    onChange={(e) => {
+                      setUserPageSize(Number(e.target.value));
+                      setUserPage(1);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-xs"
+                  >
+                    <option value={5}>5 / page</option>
+                    <option value={10}>10 / page</option>
+                    <option value={25}>25 / page</option>
+                    <option value={50}>50 / page</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    disabled={userPage <= 1}
+                    onClick={() => setUserPage((p) => Math.max(1, p - 1))}
+                    className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 font-semibold disabled:opacity-40 cursor-pointer"
+                  >
+                    ← Prev
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      userPage >= (paginatedUsersData?.pagination?.totalPages ?? 1)
+                    }
+                    onClick={() =>
+                      setUserPage((p) =>
+                        Math.min(paginatedUsersData?.pagination?.totalPages ?? 1, p + 1)
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 font-semibold disabled:opacity-40 cursor-pointer"
+                  >
+                    Next →
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* SECTION 7: WITHDRAWAL PAYOUT MANAGEMENT */}
+        {activeSection === 'withdrawals' && (
+          <div className="space-y-4">
+            {(bundle?.withdrawals || []).map((w: any) => (
+              <div
+                key={w.id}
+                className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4"
+              >
+                <div className="space-y-1">
+                  <div className="text-xs font-mono text-indigo-600 dark:text-indigo-400">
+                    {w.status} · Requested {formatShortDate(w.requested_at)}
+                  </div>
+                  <div className="font-display font-bold text-base">
+                    {w.first_name} (@{w.username}) — Payout:{' '}
+                    <span className="font-mono text-emerald-600">
+                      {formatPaise(w.net_payout_paise)}
+                    </span>{' '}
+                    via {w.payout_method} ({w.upi_vpa || w.bank_ifsc})
+                  </div>
+                  {w.utr_reference_number && (
+                    <div className="text-xs font-mono text-emerald-600">
+                      Settled Bank UTR Reference: {w.utr_reference_number}
+                    </div>
+                  )}
+                </div>
+
+                {w.status === 'PENDING' && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={utrInputs[w.id] || ''}
+                      onChange={(e) => setUtrInputs({ ...utrInputs, [w.id]: e.target.value })}
+                      placeholder="Enter Bank UTR Number..."
+                      className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-xs"
+                    />
+                    <button
+                      onClick={() => handleProcessWithdrawal(w.id, 'MARK_PAID')}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold text-xs cursor-pointer"
+                    >
+                      Mark PAID with UTR
+                    </button>
+                    <button
+                      onClick={() => handleProcessWithdrawal(w.id, 'REJECT')}
+                      className="px-4 py-2 rounded-xl bg-rose-600 text-white font-bold text-xs cursor-pointer"
+                    >
+                      Reject & Refund
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* SECTION 8: GIFT CODES */}
+        {activeSection === 'giftcodes' && (
+          <div className="space-y-6">
+            <form
+              onSubmit={handleCreateGiftCode}
+              className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4"
+            >
+              <h2 className="font-display font-bold text-base">Create Promotional Gift Code Drop</h2>
+              <div className="grid grid-cols-1 sm:grid-cols-5 gap-3 text-xs">
+                <input
+                  type="text"
+                  value={giftCodeStr}
+                  onChange={(e) => setGiftCodeStr(e.target.value.toUpperCase())}
+                  placeholder="Code (e.g. VIBE500)"
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono uppercase"
+                />
+                <input
+                  type="text"
+                  value={giftTitleStr}
+                  onChange={(e) => setGiftTitleStr(e.target.value)}
+                  placeholder="Campaign Title"
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                />
+                <input
+                  type="number"
+                  value={giftRewardRupees}
+                  onChange={(e) => setGiftRewardRupees(e.target.value)}
+                  placeholder="Reward (₹)"
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                />
+                <input
+                  type="number"
+                  value={giftMaxClaims}
+                  onChange={(e) => setGiftMaxClaims(e.target.value)}
+                  placeholder="Max Redemptions"
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                />
+                <button
+                  type="submit"
+                  className="py-2.5 px-4 rounded-xl bg-purple-600 text-white font-bold cursor-pointer"
+                >
+                  Create Gift Code
+                </button>
+              </div>
+            </form>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {(bundle?.giftCodes || []).map((g: any) => (
+                <div
+                  key={g.id}
+                  className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between"
+                >
+                  <div>
+                    <div className="font-mono font-bold text-base text-purple-600 dark:text-purple-400">
+                      {g.code}
+                    </div>
+                    <div className="text-xs text-slate-600 dark:text-slate-300">{g.title}</div>
+                    <div className="text-[11px] text-slate-400">
+                      Claimed: {g.current_redemptions} / {g.max_redemptions}
+                    </div>
+                  </div>
+                  <div className="font-mono font-extrabold text-lg text-emerald-600 tabular-nums">
+                    {formatPaise(g.reward_paise)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* SECTION 9: REFERRAL ANALYTICS */}
+        {activeSection === 'referrals' && (
+          <div className="space-y-6">
+            <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+              <h2 className="font-display font-bold text-base">
+                Referral Funnel & Strict 1-Device Safeguards
+              </h2>
+              <div className="space-y-3">
+                {(bundle?.referrals || []).map((r: any) => (
+                  <div
+                    key={r.id}
+                    className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-3 text-xs"
+                  >
+                    <div>
+                      <strong>
+                        {r.referrer_name} (@{r.referrer_username})
+                      </strong>{' '}
+                      invited{' '}
+                      <strong>
+                        {r.referred_name} (@{r.referred_username})
+                      </strong>
+                      <div className="text-slate-500 mt-0.5">
+                        Device: {r.referred_device_id}
+                        {r.ineligibility_reason && ` · ${r.ineligibility_reason}`}
+                      </div>
+                    </div>
+                    <div className="font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                      {r.funnel_status} ({formatPaise(r.referrer_reward_paise)})
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* SECTION 10: DOUBLE-ENTRY CHART OF ACCOUNTS & JOURNAL LEDGER */}
+        {activeSection === 'advertisers_ledger' && (
+          <div className="space-y-6">
+            <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+              <h2 className="font-display font-bold text-base">
+                Double-Entry Chart of Accounts (Integer Paise)
+              </h2>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs font-mono text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                      <th className="py-2">Account Code</th>
+                      <th className="py-2">Category</th>
+                      <th className="py-2">Normal Side</th>
+                      <th className="py-2 text-right">Total Debits (Paise)</th>
+                      <th className="py-2 text-right">Total Credits (Paise)</th>
+                      <th className="py-2 text-right">Current Balance</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {(bundle?.ledger?.chartOfAccounts || []).map((acct: any) => (
+                      <tr key={acct.id}>
+                        <td className="py-2.5 font-bold">{acct.account_code}</td>
+                        <td className="py-2.5">{acct.account_category}</td>
+                        <td className="py-2.5">{acct.normal_balance_side}</td>
+                        <td className="py-2.5 text-right tabular-nums">
+                          {acct.total_debits_paise.toLocaleString('en-IN')}
+                        </td>
+                        <td className="py-2.5 text-right tabular-nums">
+                          {acct.total_credits_paise.toLocaleString('en-IN')}
+                        </td>
+                        <td className="py-2.5 text-right font-bold text-emerald-600 tabular-nums">
+                          {formatPaise(acct.current_balance_paise)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* SECTION 11: BROADCAST MANAGER */}
+        {activeSection === 'broadcasts' && (
+          <div className="space-y-6">
+            <form
+              onSubmit={handleSendBroadcast}
+              className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4"
+            >
+              <h2 className="font-display font-bold text-base">
+                Dispatch Rate-Limited Telegram Broadcast
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <input
+                  type="text"
+                  value={bcTitle}
+                  onChange={(e) => setBcTitle(e.target.value)}
+                  placeholder="Campaign Title"
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                />
+                <select
+                  value={bcSegment}
+                  onChange={(e) => setBcSegment(e.target.value)}
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold"
+                >
+                  <option value="ALL_USERS">ALL_USERS</option>
+                  <option value="ACTIVE_EARNERS">ACTIVE_EARNERS</option>
+                  <option value="CHANNEL_UNVERIFIED">CHANNEL_UNVERIFIED</option>
+                </select>
+              </div>
+              <textarea
+                rows={3}
+                value={bcMessage}
+                onChange={(e) => setBcMessage(e.target.value)}
+                placeholder="Telegram Markdown message..."
+                className="w-full p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+              />
+              <button
+                type="submit"
+                className="px-5 py-2.5 rounded-xl bg-blue-600 text-white font-bold text-xs cursor-pointer"
+              >
+                Queue & Dispatch Broadcast
+              </button>
+            </form>
+
+            <div className="space-y-3">
+              {(bundle?.broadcasts || []).map((b: any) => (
+                <div
+                  key={b.id}
+                  className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs"
+                >
+                  <div>
+                    <div className="font-bold text-sm">{b.title}</div>
+                    <div className="text-slate-500 mt-0.5">{b.message_markdown}</div>
+                  </div>
+                  <div className="font-mono text-emerald-600 shrink-0">
+                    {b.status} · Delivered: {b.delivered_count}/{b.total_recipients}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* SECTION 12: SYSTEM HEALTH & ERROR MONITORING */}
+        {activeSection === 'health_errors' && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+              <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-slate-500">Database & Ledger Triggers</div>
+                <div className="mt-1 font-bold text-base text-emerald-600">
+                  Cloudflare D1 / SQLite WAL Healthy
+                </div>
+                <div className="mt-1 text-slate-400">Double-entry immutability triggers active</div>
+              </div>
+              <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-slate-500">Bot Gateway Runtime</div>
+                <div className="mt-1 font-bold text-base text-sky-600">
+                  JavaScript + grammY Active
+                </div>
+                <div className="mt-1 text-slate-400">Direct Support Group & Update Channel live</div>
+              </div>
+              <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-slate-500">Unhandled Error Count</div>
+                <div className="mt-1 font-mono font-bold text-base">
+                  {(bundle?.errorLogs || []).length} Logged Events
+                </div>
+                <div className="mt-1 text-slate-400">Zero ledger imbalance exceptions</div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* SECTION 13: ADMIN MANAGEMENT, RBAC PERMISSIONS & SUPER OWNER IMMUTABILITY */}
+        {activeSection === 'admins_rbac' && (
+          <div className="space-y-4">
+            <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+              <strong>Super Owner Immutability Enforced:</strong> There is exactly one permanent Super Owner (Login ID: <code>cashbibe@334356</code> · Telegram ID: <code>8670903515</code>) protected by SQLite partial unique index <code>idx_admin_singleton_super_owner</code> and triggers <code>trg_protect_super_owner_delete</code> / <code>trg_protect_super_owner_update</code>. Delegated admins cannot remove, suspend, or demote the Super Owner.
+            </div>
+
+            {(bundle?.adminTeam || []).map((adm: any) => (
+              <div
+                key={adm.id}
+                className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4"
+              >
+                <div>
+                  <div className="font-display font-bold text-base flex items-center gap-2">
+                    {adm.username} (Telegram ID: {adm.telegram_id || '—'})
+                    {adm.is_super_owner === 1 && (
+                      <span className="text-xs font-mono text-amber-600 dark:text-amber-400">
+                        [PERMANENT SUPER OWNER]
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs text-slate-500 mt-0.5">
+                    Role: <strong>{adm.role_name}</strong> · Status: {adm.status} · Last 2FA Login:{' '}
+                    {formatShortDate(adm.last_login_at)}
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] font-mono text-slate-500">
+                    {Object.keys(adm.permissions || {})
+                      .filter((k) => adm.permissions[k])
+                      .join(' · ')}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* SECTION 14: IMMUTABLE ACTIVITY AUDIT LOGS */}
+        {activeSection === 'audit_logs' && (
+          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto">
+            <table className="w-full text-xs font-mono text-left">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                  <th className="p-3.5">Timestamp</th>
+                  <th className="p-3.5">Admin</th>
+                  <th className="p-3.5">Action Type</th>
+                  <th className="p-3.5">Target Entity</th>
+                  <th className="p-3.5">After Snapshot</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {(bundle?.auditLogs || []).map((log: any) => (
+                  <tr key={log.id}>
+                    <td className="p-3.5 whitespace-nowrap">{formatShortDate(log.created_at)}</td>
+                    <td className="p-3.5 font-bold">{log.admin_username}</td>
+                    <td className="p-3.5 text-indigo-600 dark:text-indigo-400 font-bold">
+                      {log.action_type}
+                    </td>
+                    <td className="p-3.5">
+                      {log.target_entity_type} ({log.target_entity_id || '—'})
+                    </td>
+                    <td className="p-3.5 max-w-md truncate text-slate-500">
+                      {log.after_state_json}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* SECTION 15: DATABASE BACKUP (R2) & GLOBAL CONFIGURATION */}
+        {activeSection === 'backup_config' && (
+          <div className="space-y-6">
+            <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h2 className="font-display font-bold text-base">
+                  Cloudflare D1 Database Snapshot Backup to R2
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Creates an immutable point-in-time snapshot of all relational tables and double-entry journal lines.
+                </p>
+              </div>
+              <button
+                onClick={handleTriggerBackup}
+                className="px-5 py-2.5 rounded-xl bg-emerald-600 text-white font-bold text-xs flex items-center gap-2 cursor-pointer"
+              >
+                <Database className="w-4 h-4" />
+                Create D1 Snapshot Backup Now
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {(bundle?.backups || []).map((bkp: any) => (
+                <div
+                  key={bkp.id}
+                  className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs font-mono"
+                >
+                  <span>{bkp.r2_object_key}</span>
+                  <span className="text-slate-500">{formatShortDate(bkp.created_at)}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+};

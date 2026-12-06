@@ -1,0 +1,6 @@
+{
+  "name": "CashVibe",
+  "description": "Vibrant Telegram earning and rewards ecosystem featuring a grammY Telegram Bot, 5-tab Mini App, double-entry integer-paise wallet ledger, risk-based device verification, and 18-module RBAC Admin Control Panel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

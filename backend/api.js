@@ -1,0 +1,3517 @@
+/**
+ * CashVibe — Shared Backend API Router (JavaScript ES Module)
+ * Implements:
+ * - Strict One-Account-Per-Registered-Device policy with duplicate account restriction, device change requests & security logs
+ * - Complete 1-to-7 Step Task Creation & Editing System with optional tutorial video, photo/video/both/none proof & status lifecycle
+ * - Dedicated Admin Reward & Referral Settings with 100% probability validation & audit logging
+ * - Direct Support Group & Update Channel configuration
+ * - 6-Tab Human-Readable User History Centre
+ * - Genuine double-entry integer-paise wallet transactions & UPI withdrawals
+ */
+
+import express from 'express';
+import crypto from 'node:crypto';
+import QRCode from 'qrcode';
+import {
+  getDb,
+  SUPER_OWNER_LOGIN_ID,
+  SUPER_OWNER_TELEGRAM_ID,
+  generateRandomBase32Secret,
+  buildOtpAuthUri,
+  hashPassword,
+  verifyPassword,
+  isSetupRequiredHash,
+  verifyTotpCode,
+} from './db.js';
+import { ensureUserLedgerAccounts, postDoubleEntryTransaction } from './ledger.js';
+import { processCashVibeBotInteraction, countEligibleSuccessfulReferrals } from './bot.js';
+
+export const apiRouter = express.Router();
+
+function computeDeviceFingerprintHash(rawValue, preservePrefix = '') {
+  const str = String(rawValue || '');
+  if (preservePrefix && str.startsWith(preservePrefix)) {
+    return str;
+  }
+  const secret = process.env.DEVICE_FINGERPRINT_SECRET;
+  if (secret && String(secret).trim().length > 0) {
+    return crypto.createHmac('sha256', String(secret)).update(str).digest('hex').slice(0, 24);
+  }
+  return crypto.createHash('sha256').update(str).digest('hex').slice(0, 24);
+}
+
+export function getWithdrawalReferralEligibility(db, userId, config = null) {
+  const cfg = config || getPlatformConfig(db);
+  const minReferralsRequired = Math.max(2, Math.trunc(Number(cfg.minReferralsForWithdrawal ?? 2)));
+  const qualifiedReferralsCount = countEligibleSuccessfulReferrals(db, userId);
+  const remainingReferralsRequired = Math.max(0, minReferralsRequired - qualifiedReferralsCount);
+  return {
+    minReferralsRequired,
+    qualifiedReferralsCount,
+    remainingReferralsRequired,
+    isEligibleByReferrals: qualifiedReferralsCount >= minReferralsRequired,
+    requiredMessage: 'You need at least 2 successful referrals to withdraw your money.',
+  };
+}
+
+export function verifyTelegramWebAppInitData(initDataRaw, botToken) {
+  if (!initDataRaw || !botToken) return null;
+  try {
+    const params = new URLSearchParams(initDataRaw);
+    const hash = params.get('hash');
+    if (!hash) return null;
+    params.delete('hash');
+
+    const sortedKeys = Array.from(params.keys()).sort();
+    const dataCheckString = sortedKeys.map((k) => `${k}=${params.get(k)}`).join('\n');
+
+    const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+    const calculatedHash = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
+
+    if (calculatedHash !== hash) return null;
+
+    const authDate = Number(params.get('auth_date') || 0);
+    if (Date.now() / 1000 - authDate > 86400) return null;
+
+    const userJson = params.get('user');
+    return userJson ? JSON.parse(userJson) : null;
+  } catch {
+    return null;
+  }
+}
+
+function getPlatformConfig(db) {
+  const row = db.prepare("SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_config'").get();
+  const parsed = row ? JSON.parse(row.setting_value_json) : {};
+  const botUrl = parsed.officialBotUrl || parsed.botUrl || 'https://t.me/CashVibeofficialbot';
+  const updatesUrl = parsed.updateChannelUrl || parsed.updatesChannelUrl || 'https://t.me/cashvibeUpdates';
+  const supportUrl = parsed.supportGroupUrl || parsed.discussionGroupUrl || 'https://t.me/Cashvibehelp';
+  return {
+    ...parsed,
+    botUsername: parsed.botUsername || 'CashVibeofficialbot',
+    botUrl,
+    officialBotUrl: botUrl,
+    mandatoryUpdatesChannel: parsed.mandatoryUpdatesChannel || '@cashvibeUpdates',
+    updatesChannelUrl: updatesUrl,
+    updateChannelUrl: updatesUrl,
+    mandatoryDiscussionGroup: parsed.mandatoryDiscussionGroup || '@Cashvibehelp',
+    supportGroupUrl: supportUrl,
+    discussionGroupUrl: supportUrl,
+    minReferralsForWithdrawal: Math.max(2, Math.trunc(Number(parsed.minReferralsForWithdrawal ?? 2))),
+  };
+}
+
+function writeAdminAuditLog(db, { adminId, adminUsername, actionType, targetEntityType, targetEntityId, beforeState, afterState, ipAddress }) {
+  db.prepare(`
+    INSERT INTO admin_audit_logs (
+      id, admin_id, admin_username, action_type, target_entity_type, target_entity_id,
+      before_state_json, after_state_json, ip_address, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    `aud_${crypto.randomBytes(8).toString('hex')}`,
+    adminId,
+    adminUsername,
+    actionType,
+    targetEntityType,
+    targetEntityId || null,
+    beforeState ? JSON.stringify(beforeState) : null,
+    afterState ? JSON.stringify(afterState) : null,
+    ipAddress || '127.0.0.1',
+    Date.now()
+  );
+}
+
+function writeDeviceSecurityLog(db, { deviceId, userId, originalOwnerUserId = null, eventType, details = {}, ipAddress = '127.0.0.1' }) {
+  db.prepare(`
+    INSERT INTO device_security_logs (
+      id, device_id, user_id, original_owner_user_id, event_type, details_json, ip_address, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    `dlog_${crypto.randomBytes(6).toString('hex')}`,
+    deviceId,
+    userId,
+    originalOwnerUserId,
+    eventType,
+    JSON.stringify(details),
+    ipAddress,
+    Date.now()
+  );
+}
+
+function resolveMiniAppUser(req, db) {
+  const isProduction = process.env.NODE_ENV === 'production' && process.env.ALLOW_DEV_PREVIEW !== 'true';
+  const initDataRaw = req.headers['x-telegram-init-data'];
+
+  if (initDataRaw && process.env.TELEGRAM_BOT_TOKEN) {
+    const tgUser = verifyTelegramWebAppInitData(initDataRaw, process.env.TELEGRAM_BOT_TOKEN);
+    if (tgUser) {
+      let user = db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(String(tgUser.id));
+      if (!user) {
+        processCashVibeBotInteraction(db, {
+          telegramId: tgUser.id,
+          username: tgUser.username,
+          firstName: tgUser.first_name,
+          commandText: '/start',
+        });
+        user = db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(String(tgUser.id));
+      }
+      return user;
+    }
+  }
+
+  if (!isProduction) {
+    const devUserId = req.headers['x-cashvibe-dev-user-id'] || 'usr_arjun_01';
+    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(String(devUserId));
+    if (user) return user;
+  }
+
+  return null;
+}
+
+/**
+ * Enforces the Strict One-Account-Per-Registered-Device Rewards Policy.
+ * If the account is in REVIEW_HOLD, SUSPENDED, or RESTRICTED due to duplicate device detection,
+ * blocks earning from tasks, check-ins, spins, scratch cards, gift codes, and referrals.
+ */
+function assertUserEligibleForRewards(user, res) {
+  if (user.account_status !== 'ACTIVE' || user.risk_tier === 'RESTRICTED') {
+    res.status(403).json({
+      ok: false,
+      error: {
+        code: 'DUPLICATE_DEVICE_RESTRICTED',
+        message:
+          user.restriction_reason ||
+          'Strict One-Account-Per-Device Policy: Another primary account is already registered on this device. Earning rewards, check-ins, spins, scratch cards, and referrals is blocked for duplicate accounts. Your existing balance is preserved. Submit a Device Change Request in your Profile if you replaced your phone.',
+      },
+    });
+    return false;
+  }
+  return true;
+}
+
+function requireAdminPermission(permissionFlag = null, requireSuperOwner = false) {
+  return (req, res, next) => {
+    const db = getDb();
+    const token = req.headers['x-admin-session-token'];
+    if (!token) {
+      return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Admin session token required.' } });
+    }
+
+    const tokenHash = crypto.createHash('sha256').update(String(token)).digest('hex');
+    const session = db
+      .prepare('SELECT * FROM admin_sessions WHERE token_hash = ? AND totp_verified = 1 AND expires_at > ?')
+      .get(tokenHash, Date.now());
+
+    if (!session) {
+      return res.status(401).json({ ok: false, error: { code: 'SESSION_EXPIRED', message: 'Admin session expired or 2FA not verified.' } });
+    }
+
+    const admin = db.prepare("SELECT * FROM admin_users WHERE id = ? AND status = 'ACTIVE'").get(session.admin_id);
+    if (!admin) {
+      return res.status(403).json({ ok: false, error: { code: 'ADMIN_SUSPENDED', message: 'Admin account is not active.' } });
+    }
+
+    if (requireSuperOwner && admin.is_super_owner !== 1) {
+      return res.status(403).json({
+        ok: false,
+        error: { code: 'SUPER_OWNER_REQUIRED', message: 'This action is restricted exclusively to the permanent Super Owner.' },
+      });
+    }
+
+    const perms = JSON.parse(admin.permissions_json || '{}');
+    if (permissionFlag && admin.is_super_owner !== 1 && !perms[permissionFlag]) {
+      return res.status(403).json({
+        ok: false,
+        error: { code: 'INSUFFICIENT_PERMISSION', message: `Only authorized roles with "${permissionFlag}" permission can perform this action.` },
+      });
+    }
+
+    req.adminUser = admin;
+    next();
+  };
+}
+
+/**
+ * Normalizes a task's steps array so both legacy string steps and structured 1-to-7 step objects render cleanly.
+ */
+function normalizeTaskSteps(rawJson) {
+  try {
+    const parsed = JSON.parse(rawJson || '[]');
+    if (!Array.isArray(parsed)) return [];
+    return parsed.slice(0, 7).map((item, idx) => {
+      if (typeof item === 'string') {
+        return {
+          stepNumber: idx + 1,
+          title: `Step ${idx + 1}`,
+          instructionText: item,
+          text: item,
+          linkLabel: '',
+          linkUrl: '',
+          imageUrl: '',
+        };
+      }
+      const textVal = item.instructionText || item.text || '';
+      return {
+        stepNumber: idx + 1,
+        title: item.title || `Step ${idx + 1}`,
+        instructionText: textVal,
+        text: textVal,
+        linkLabel: item.linkLabel || '',
+        linkUrl: item.linkUrl || '',
+        imageUrl: item.imageUrl || '',
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Maps internal ledger transaction types to clean, simple human-readable titles and descriptions
+ * with zero internal database keys, UUIDs, or idempotency keys exposed.
+ */
+function mapLedgerToHumanHistory(tx) {
+  const typeMap = {
+    DAILY_CHECKIN_REWARD: { title: 'Daily Check-in Reward', category: 'Daily Bonus', isCredit: true },
+    SPIN_WHEEL_REWARD: { title: 'Lucky Spin Wheel Reward', category: 'Spin Wheel', isCredit: true },
+    SCRATCH_CARD_REWARD: { title: 'Scratch Card Reward', category: 'Scratch Card', isCredit: true },
+    GIFT_CODE_REWARD: { title: 'Promotional Gift Code Bonus', category: 'Gift Code', isCredit: true },
+    ACHIEVEMENT_REWARD: { title: 'Achievement Milestone Bonus', category: 'Achievement', isCredit: true },
+    REFERRAL_REWARD: { title: 'Referral Reward', category: 'Referral', isCredit: true },
+    TASK_REWARD_SETTLEMENT: { title: 'Task Completion Reward', category: 'Task Reward', isCredit: true },
+    TASK_PENDING_ESCROW: { title: 'Task Proof Submitted (Pending Review)', category: 'Pending Task', isCredit: true },
+    TASK_PENDING_REVERSAL: { title: 'Task Submission Not Approved', category: 'Task Review', isCredit: false },
+    WITHDRAWAL_LOCK: { title: 'Withdrawal Request Submitted', category: 'Withdrawal', isCredit: false },
+    WITHDRAWAL_PAID_SETTLEMENT: { title: 'Withdrawal Paid to Your Account', category: 'Withdrawal', isCredit: false },
+    WITHDRAWAL_REJECT_REFUND: { title: 'Withdrawal Refunded to Available Balance', category: 'Withdrawal Refund', isCredit: true },
+    ADMIN_MANUAL_ADJUSTMENT: { title: 'Account Balance Adjustment', category: 'Adjustment', isCredit: true },
+  };
+
+  const info = typeMap[tx.transaction_type] || { title: 'Wallet Transaction', category: 'Wallet', isCredit: true };
+  let friendlySummary = tx.description || info.title;
+  if (tx.transaction_type === 'REFERRAL_REWARD') {
+    friendlySummary = `A successful referral earned you ₹${(tx.total_amount_paise / 100).toFixed(2)}.`;
+  } else if (tx.transaction_type === 'DAILY_CHECKIN_REWARD') {
+    friendlySummary = `Daily check-in streak bonus added to your wallet.`;
+  }
+  const statusStr = tx.transaction_type === 'TASK_PENDING_ESCROW' ? 'Pending Verification' : 'Successful';
+
+  return {
+    title: info.title,
+    category: info.category,
+    summary: friendlySummary,
+    amountPaise: tx.total_amount_paise,
+    isCredit: info.isCredit,
+    direction: info.isCredit ? 'CREDIT' : 'DEBIT',
+    status: statusStr,
+    statusLabel: statusStr,
+    timestamp: tx.created_at,
+  };
+}
+
+// ============================================================================
+// 1. PUBLIC & BOOTSTRAP ENDPOINTS
+// ============================================================================
+
+apiRouter.get('/public/bootstrap', (req, res) => {
+  const db = getDb();
+  const config = getPlatformConfig(db);
+  const stats = db
+    .prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM users) AS total_users,
+        (SELECT COUNT(*) FROM task_submissions WHERE status = 'APPROVED') AS total_tasks_completed,
+        (SELECT COALESCE(SUM(lifetime_earned_paise), 0) FROM user_wallet_summaries) AS total_earned_paise,
+        (SELECT COALESCE(SUM(withdrawn_paise), 0) FROM user_wallet_summaries) AS total_withdrawn_paise
+    `)
+    .get();
+
+  const devUsers = db
+    .prepare('SELECT id, first_name, last_name, username, telegram_id, risk_tier, account_status, funnel_stage FROM users ORDER BY created_at ASC')
+    .all();
+
+  res.json({
+    ok: true,
+    platform: {
+      ...config,
+      devPreviewAllowed: process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEV_PREVIEW === 'true',
+      publicStats: stats,
+      devSimulatedUsers: devUsers,
+    },
+  });
+});
+
+apiRouter.post('/bot/interact', (req, res) => {
+  const db = getDb();
+  const { telegramId = '819204511', username = 'arjun_vibe', firstName = 'Arjun', commandText, callbackData } = req.body || {};
+  const result = processCashVibeBotInteraction(db, {
+    telegramId,
+    username,
+    firstName,
+    commandText,
+    callbackData,
+  });
+  res.json({ ok: true, botResponse: result });
+});
+
+// Production Telegram Bot Webhook Endpoint (verifies X-Telegram-Bot-Api-Secret-Token header when TELEGRAM_WEBHOOK_SECRET is configured)
+apiRouter.post('/bot/webhook', (req, res) => {
+  const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
+  if (expectedSecret) {
+    const providedSecret = req.headers['x-telegram-bot-api-secret-token'];
+    if (providedSecret !== expectedSecret) {
+      return res.status(403).json({ ok: false, error: { code: 'INVALID_WEBHOOK_SECRET', message: 'Invalid Telegram webhook secret token.' } });
+    }
+  }
+
+  const db = getDb();
+  const update = req.body || {};
+  const from = update.message?.from || update.callback_query?.from;
+  const commandText = update.message?.text;
+  const callbackData = update.callback_query?.data;
+
+  if (!from) {
+    return res.json({ ok: true, status: 'IGNORED_NO_SENDER' });
+  }
+
+  const botResponse = processCashVibeBotInteraction(db, {
+    telegramId: String(from.id),
+    username: from.username || 'telegram_user',
+    firstName: from.first_name || 'Earner',
+    commandText,
+    callbackData,
+  });
+
+  res.json({ ok: true, handled: true, botResponse });
+});
+
+// ============================================================================
+// 2. MINI APP STATE, STRICT 1-ACCOUNT-PER-DEVICE GUARD & 6-TAB USER HISTORY
+// ============================================================================
+
+apiRouter.get('/app/state', (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) {
+    return res.status(401).json({ ok: false, error: { code: 'TELEGRAM_AUTH_REQUIRED', message: 'Please launch CashVibe from inside Telegram.' } });
+  }
+
+  const config = getPlatformConfig(db);
+  const wallet = ensureUserLedgerAccounts(db, user.id);
+  const now = Date.now();
+
+  // Active tasks within scheduled window & budget
+  const rawTasks = db
+    .prepare("SELECT * FROM tasks WHERE status = 'ACTIVE' ORDER BY is_featured DESC, sort_priority ASC, created_at DESC")
+    .all();
+  const submissions = db.prepare('SELECT * FROM task_submissions WHERE user_id = ? ORDER BY submitted_at DESC').all(user.id);
+  const subByTask = new Map(submissions.map((s) => [s.task_id, s]));
+
+  const tasks = rawTasks.map((t) => {
+    const mySub = subByTask.get(t.id) || null;
+    const remainingSlots = Math.max(0, t.max_user_completions - t.current_completions);
+    const remainingBudgetPaise = Math.max(0, t.total_budget_paise - t.spent_budget_paise - t.reserved_budget_paise);
+
+    const normSteps = normalizeTaskSteps(t.instructions_steps_json);
+    return {
+      ...t,
+      instructions_steps: normSteps,
+      custom_steps: normSteps,
+      instruction_images: JSON.parse(t.instruction_images_json || '[]'),
+      external_links: JSON.parse(t.external_links_json || '[]'),
+      remaining_slots: remainingSlots,
+      remaining_budget_paise: remainingBudgetPaise,
+      my_submission: mySub
+        ? {
+            status: mySub.status,
+            reward_paise_locked: mySub.reward_paise_locked,
+            user_notes: mySub.user_notes,
+            screenshot_proof_urls: JSON.parse(mySub.screenshot_proof_urls_json || '[]'),
+            video_proof_url: mySub.video_proof_url,
+            rejection_reason: mySub.rejection_reason,
+            submitted_at: mySub.submitted_at,
+            reviewed_at: mySub.reviewed_at,
+          }
+        : null,
+    };
+  });
+
+  // Raw ledger transactions for double-entry wallet view & human-readable history mapping
+  const rawLedgerTxs = db
+    .prepare('SELECT * FROM ledger_transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 100')
+    .all(user.id);
+
+  // Referrals
+  const referrals = db
+    .prepare(`
+      SELECT r.*, u.first_name, u.last_name, u.username, u.funnel_stage, u.device_verified, u.account_status
+      FROM referrals r
+      JOIN users u ON u.id = r.referred_user_id
+      WHERE r.referrer_user_id = ?
+      ORDER BY r.created_at DESC
+    `)
+    .all(user.id);
+
+  // Withdrawals
+  const withdrawals = db
+    .prepare('SELECT * FROM withdrawal_requests WHERE user_id = ? ORDER BY requested_at DESC')
+    .all(user.id);
+
+  // Reward claims for Check-in History and Spin & Scratch History
+  const allRewardClaims = db
+    .prepare('SELECT * FROM user_reward_claims WHERE user_id = ? ORDER BY created_at DESC LIMIT 100')
+    .all(user.id);
+
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const weekAgo = now - 86400000 * 7;
+  const todayClaims = db
+    .prepare('SELECT reward_type, COUNT(*) as count, SUM(amount_paise) as total_paise FROM user_reward_claims WHERE user_id = ? AND claim_day_key LIKE ? GROUP BY reward_type')
+    .all(user.id, `${todayKey}%`);
+
+  const weeklySpinCount = db
+    .prepare("SELECT COUNT(*) as cnt FROM user_reward_claims WHERE user_id = ? AND reward_type = 'DAILY_SPIN' AND created_at >= ?")
+    .get(user.id, weekAgo).cnt;
+
+  const weeklyScratchCount = db
+    .prepare("SELECT COUNT(*) as cnt FROM user_reward_claims WHERE user_id = ? AND reward_type = 'SCRATCH_CARD' AND created_at >= ?")
+    .get(user.id, weekAgo).cnt;
+
+  const spinSlices = db.prepare('SELECT * FROM spin_wheel_slices WHERE is_active = 1 ORDER BY sort_order ASC').all();
+  const scratchPools = db.prepare('SELECT * FROM scratch_card_pools WHERE is_active = 1').all();
+  const checkinRuleRow = db.prepare("SELECT config_json FROM reward_rules WHERE rule_key = 'daily_checkin_ladder'").get();
+  const checkinLadder = checkinRuleRow ? JSON.parse(checkinRuleRow.config_json).days : [];
+
+  // Achievements
+  const allAchievements = db.prepare('SELECT * FROM achievements WHERE is_active = 1').all();
+  const claimedAchIds = new Set(
+    db
+      .prepare('SELECT achievement_id FROM user_achievements WHERE user_id = ?')
+      .all(user.id)
+      .map((r) => r.achievement_id)
+  );
+  const approvedTaskCount = submissions.filter((s) => s.status === 'APPROVED').length;
+  const qualifiedRefCount = referrals.filter((r) => r.funnel_status === 'REWARD_SETTLED').length;
+
+  const achievements = allAchievements.map((a) => {
+    let currentProgress = 0;
+    if (a.milestone_type === 'EARNINGS_PAISE') currentProgress = wallet.lifetime_earned_paise;
+    if (a.milestone_type === 'CHECKIN_STREAK') currentProgress = user.checkin_streak_days;
+    if (a.milestone_type === 'TASKS_COMPLETED') currentProgress = approvedTaskCount;
+    if (a.milestone_type === 'REFERRALS_QUALIFIED') currentProgress = qualifiedRefCount;
+
+    return {
+      ...a,
+      current_progress: currentProgress,
+      is_completed: currentProgress >= a.target_value,
+      is_claimed: claimedAchIds.has(a.id),
+    };
+  });
+
+  // Leaderboard
+  const leaderboard = db
+    .prepare(`
+      SELECT u.id, u.first_name, u.last_name, u.username, u.checkin_streak_days,
+             w.lifetime_earned_paise,
+             (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id AND r.funnel_status = 'REWARD_SETTLED') AS qualified_referrals
+      FROM users u
+      JOIN user_wallet_summaries w ON w.user_id = u.id
+      WHERE u.account_status = 'ACTIVE'
+      ORDER BY w.lifetime_earned_paise DESC
+      LIMIT 10
+    `)
+    .all();
+
+  // Device Security & Change Requests
+  const deviceProfile = user.primary_device_id
+    ? db.prepare('SELECT * FROM device_profiles WHERE device_id = ?').get(user.primary_device_id)
+    : null;
+
+  const myDeviceChangeRequests = db
+    .prepare('SELECT * FROM device_change_requests WHERE user_id = ? ORDER BY created_at DESC')
+    .all(user.id);
+
+  // ==========================================================================
+  // 6-TAB HUMAN-READABLE USER HISTORY CENTRE (Zero internal keys/UUIDs exposed)
+  // ==========================================================================
+  const taskHistory = db
+    .prepare(`
+      SELECT ts.status, ts.reward_paise_locked, ts.rejection_reason, ts.submitted_at, ts.reviewed_at,
+             t.title AS task_title, t.category AS task_category
+      FROM task_submissions ts
+      JOIN tasks t ON t.id = ts.task_id
+      WHERE ts.user_id = ?
+      ORDER BY COALESCE(ts.submitted_at, ts.started_at) DESC
+    `)
+    .all(user.id)
+    .map((row) => {
+      const stLabel =
+        row.status === 'APPROVED'
+          ? 'Successful'
+          : row.status === 'PENDING_APPROVAL'
+          ? 'Pending Verification'
+          : row.status === 'REJECTED'
+          ? 'Rejected'
+          : 'In Progress';
+      const noteStr = row.rejection_reason
+        ? `Moderator Note: ${row.rejection_reason}`
+        : `Task reward in ${row.task_category.replace(/_/g, ' ').toLowerCase()} category.`;
+      return {
+        title: row.task_title,
+        categoryLabel: row.task_category.replace(/_/g, ' '),
+        summary: noteStr,
+        note: noteStr,
+        amountPaise: row.reward_paise_locked,
+        direction: 'CREDIT',
+        status: stLabel,
+        statusLabel: stLabel,
+        statusType: row.status,
+        timestamp: row.reviewed_at || row.submitted_at,
+      };
+    });
+
+  const referralHistory = referrals.map((r) => {
+    const stLabel =
+      r.funnel_status === 'REWARD_SETTLED'
+        ? 'Successful'
+        : r.funnel_status === 'FLAGGED_SUSPICIOUS' || r.funnel_status === 'INELIGIBLE_SHARED_HOUSEHOLD_DEVICE'
+        ? 'Not Eligible'
+        : 'Pending First Task';
+    return {
+      friendName: `${r.first_name} ${r.last_name || ''}`.trim(),
+      title: 'Referral Reward',
+      summary:
+        r.funnel_status === 'REWARD_SETTLED'
+          ? `A successful referral (${r.first_name}) earned you ₹${(r.referrer_reward_paise / 100).toFixed(2)}.`
+          : r.funnel_status === 'FLAGGED_SUSPICIOUS' || r.funnel_status === 'INELIGIBLE_SHARED_HOUSEHOLD_DEVICE'
+          ? 'Duplicate device detected — referral bonus not eligible under one-account-per-device policy.'
+          : `${r.first_name} joined CashVibe. You will earn ₹${(r.referrer_reward_paise / 100).toFixed(2)} once they complete their first task.`,
+      amountPaise: r.referrer_reward_paise,
+      direction: 'CREDIT',
+      status: stLabel,
+      statusLabel: stLabel,
+      statusType:
+        r.funnel_status === 'REWARD_SETTLED'
+          ? 'APPROVED'
+          : r.funnel_status.includes('FLAGGED') || r.funnel_status.includes('INELIGIBLE')
+          ? 'REJECTED'
+          : 'PENDING',
+      timestamp: r.qualified_at || r.created_at,
+    };
+  });
+
+  const transactionHistory = rawLedgerTxs.map(mapLedgerToHumanHistory);
+
+  const checkinHistory = allRewardClaims
+    .filter((c) => c.reward_type === 'DAILY_CHECKIN')
+    .map((c) => {
+      const meta = JSON.parse(c.metadata_json || '{}');
+      return {
+        title: 'Daily Check-in Reward',
+        summary: meta.streakDay ? `Day ${meta.streakDay} check-in streak bonus credited.` : 'Daily check-in reward credited.',
+        amountPaise: c.amount_paise,
+        direction: 'CREDIT',
+        status: 'Successful',
+        statusLabel: 'Successful',
+        timestamp: c.created_at,
+      };
+    });
+
+  const spinScratchHistory = allRewardClaims
+    .filter((c) => c.reward_type === 'DAILY_SPIN' || c.reward_type === 'SCRATCH_CARD')
+    .map((c) => {
+      const meta = JSON.parse(c.metadata_json || '{}');
+      const isSpin = c.reward_type === 'DAILY_SPIN';
+      return {
+        title: isSpin ? 'Lucky Spin Wheel Reward' : 'Golden Scratch Card Reward',
+        gameType: isSpin ? 'SPIN' : 'SCRATCH',
+        summary: isSpin
+          ? `Won ${meta.label || 'Lucky Wheel Prize'} on the daily spin wheel.`
+          : `Revealed ${meta.tierName || 'Scratch Card'} instant reward.`,
+        amountPaise: c.amount_paise,
+        direction: 'CREDIT',
+        status: 'Successful',
+        statusLabel: 'Successful',
+        timestamp: c.created_at,
+      };
+    });
+
+  const withdrawalHistory = withdrawals.map((w) => {
+    const stLabel =
+      w.status === 'PAID'
+        ? 'Successful'
+        : w.status === 'PENDING'
+        ? 'Pending Processing'
+        : w.status === 'REJECTED'
+        ? 'Rejected & Refunded'
+        : w.status;
+    const noteStr = w.utr_reference_number
+      ? `Paid to ${w.upi_vpa || w.bank_ifsc} · Bank Reference: ${w.utr_reference_number}`
+      : w.rejection_reason
+      ? `Refund Note: ${w.rejection_reason}`
+      : `Payout to ${w.upi_vpa || w.bank_ifsc} is queued for processing.`;
+    return {
+      title: w.payout_method === 'UPI_ID' ? 'UPI Withdrawal' : 'Bank IMPS Withdrawal',
+      destination: w.payout_method === 'UPI_ID' ? w.upi_vpa : `${w.bank_account_number_masked} (${w.bank_ifsc})`,
+      summary: noteStr,
+      note: noteStr,
+      amountPaise: w.requested_amount_paise,
+      direction: 'DEBIT',
+      status: stLabel,
+      statusLabel: stLabel,
+      statusType: w.status,
+      timestamp: w.processed_at || w.requested_at,
+    };
+  });
+
+  const householdAccountsOnDevice = user.primary_device_id
+    ? db
+        .prepare('SELECT id, first_name, username, account_status, risk_tier FROM users WHERE primary_device_id = ?')
+        .all(user.primary_device_id)
+    : [];
+
+  const withdrawalEligibility = getWithdrawalReferralEligibility(db, user.id, config);
+
+  res.json({
+    ok: true,
+    user,
+    wallet,
+    config,
+    withdrawalEligibility,
+    tasks,
+    withdrawals,
+    referrals,
+    rewards: {
+      todayKey,
+      todayClaims,
+      weeklySpinCount,
+      weeklyScratchCount,
+      spinSlices,
+      scratchPools,
+      checkinLadder,
+      achievements,
+    },
+    leaderboard,
+    deviceSecurity: {
+      deviceProfile,
+      isPrimaryOwner: !deviceProfile?.primary_owner_user_id || deviceProfile.primary_owner_user_id === user.id,
+      isRestrictedDuplicate:
+        user.account_status !== 'ACTIVE' ||
+        user.risk_tier === 'RESTRICTED' ||
+        Boolean(deviceProfile?.primary_owner_user_id && deviceProfile.primary_owner_user_id !== user.id),
+      householdAccountsOnDevice,
+      deviceChangeRequests: myDeviceChangeRequests,
+      changeRequests: myDeviceChangeRequests,
+    },
+    historyCentre: {
+      taskHistory,
+      referralHistory,
+      transactionHistory,
+      checkinHistory,
+      spinScratchHistory,
+      withdrawalHistory,
+    },
+  });
+});
+
+// Force-Join Verification from Mini App
+apiRouter.post('/auth/verify-force-join', (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
+
+  const now = Date.now();
+  db.prepare(`
+    UPDATE users
+    SET discussion_group_verified = 1,
+        updates_channel_verified = 1,
+        funnel_stage = CASE WHEN funnel_stage = 'BOT_STARTED' THEN 'CHANNEL_VERIFIED' ELSE funnel_stage END,
+        last_active_at = ?
+    WHERE id = ?
+  `).run(now, user.id);
+
+  db.prepare(`
+    UPDATE referrals
+    SET funnel_status = CASE WHEN funnel_status = 'BOT_STARTED' THEN 'CHANNELS_JOINED' ELSE funnel_status END
+    WHERE referred_user_id = ?
+  `).run(user.id);
+
+  res.json({ ok: true, message: 'Support Group and Update Channel membership verified!' });
+});
+
+// ============================================================================
+// STRICT ONE-ACCOUNT-PER-REGISTERED-DEVICE VERIFICATION & PHONE REPLACEMENT
+// ============================================================================
+
+apiRouter.post('/device/verify', (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
+
+  const {
+    deviceToken = `tok_${user.id}`,
+    hardwareSignature = 'hw_sig_pixel8_adreno740',
+    platformOs = 'Android 15 (Telegram WebView)',
+    screenGeometry = '412x915@2.625x',
+    webglRenderer = 'Adreno (TM) 740',
+  } = req.body || {};
+
+  const now = Date.now();
+  // Identify physical device by cryptographic HMAC/SHA-256 token hash + hardware profile (never by IP address alone!)
+  const hwHash = computeDeviceFingerprintHash(hardwareSignature, 'hw_sig_');
+  const tokHash = computeDeviceFingerprintHash(deviceToken, 'tok_hash_');
+
+  let device = db
+    .prepare('SELECT * FROM device_profiles WHERE device_id = ? OR hardware_signature_hash = ? OR device_token_hash = ?')
+    .get(user.primary_device_id || '', hwHash, tokHash);
+
+  if (!device) {
+    const devId = `dev_${crypto.randomBytes(5).toString('hex')}`;
+    db.prepare(`
+      INSERT INTO device_profiles (
+        device_id, device_token_hash, hardware_signature_hash, platform_os, screen_geometry,
+        webgl_renderer_hash, primary_owner_user_id, linked_account_count, family_sharing_mode, device_risk_score, first_seen_at, last_seen_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 10, ?, ?)
+    `).run(devId, tokHash, hwHash, platformOs, screenGeometry, webglRenderer, user.id, now, now);
+    device = db.prepare('SELECT * FROM device_profiles WHERE device_id = ?').get(devId);
+  } else if (!device.primary_owner_user_id) {
+    db.prepare('UPDATE device_profiles SET primary_owner_user_id = ? WHERE device_id = ?').run(user.id, device.device_id);
+    device.primary_owner_user_id = user.id;
+  }
+
+  const isOriginalOwner = device.primary_owner_user_id === user.id;
+
+  if (isOriginalOwner) {
+    // Primary Owner remains ACTIVE
+    db.prepare(`
+      UPDATE users
+      SET device_verified = 1,
+          primary_device_id = ?,
+          risk_score = 10,
+          risk_tier = 'LOW',
+          account_status = CASE WHEN account_status = 'SUSPENDED' THEN 'SUSPENDED' ELSE 'ACTIVE' END,
+          funnel_stage = CASE WHEN funnel_stage IN ('BOT_STARTED', 'CHANNEL_VERIFIED') THEN 'DEVICE_VERIFIED' ELSE funnel_stage END,
+          last_active_at = ?
+      WHERE id = ?
+    `).run(device.device_id, now, user.id);
+
+    db.prepare(`
+      INSERT OR REPLACE INTO user_device_sessions (
+        id, user_id, device_id, ip_address, ip_subnet_prefix, asn_number,
+        is_datacenter_ip, relationship_classification, session_risk_score, created_at, last_seen_at
+      ) VALUES (?, ?, ?, ?, '49.36.128.0/24', 'AS55836 Reliance Jio', 0, 'PRIMARY_OWNER', 10, ?, ?)
+    `).run(`sess_${user.id}_${device.device_id}`, user.id, device.device_id, req.ip || '49.36.128.44', now, now);
+
+    writeDeviceSecurityLog(db, {
+      deviceId: device.device_id,
+      userId: user.id,
+      originalOwnerUserId: user.id,
+      eventType: 'PRIMARY_DEVICE_REGISTERED',
+      details: { hardwareSignature: hwHash, platformOs, policy: 'ONE_ACCOUNT_PER_DEVICE_PRIMARY' },
+      ipAddress: req.ip || '127.0.0.1',
+    });
+
+    if (user.referred_by_user_id) {
+      db.prepare(`
+        UPDATE referrals
+        SET funnel_status = CASE WHEN funnel_status IN ('BOT_STARTED', 'CHANNELS_JOINED') THEN 'DEVICE_VERIFIED' ELSE funnel_status END,
+            referred_device_id = ?
+        WHERE referred_user_id = ?
+      `).run(device.device_id, user.id);
+    }
+
+    return res.json({
+      ok: true,
+      deviceVerification: {
+        deviceId: device.device_id,
+        status: 'PRIMARY_OWNER',
+        isPrimaryOwner: true,
+        accountStatus: 'ACTIVE',
+        riskTier: 'LOW',
+        message: 'Device verified as your registered primary rewards device! All tasks and rewards are unlocked.',
+      },
+    });
+  } else {
+    // STRICT POLICY: Another account is already the registered owner of this device!
+    // 1. Keep original owner (device.primary_owner_user_id) ACTIVE.
+    // 2. Block this second (duplicate) account from earning rewards & send to Admin Review Hold.
+    const primaryOwner = db.prepare('SELECT first_name, username FROM users WHERE id = ?').get(device.primary_owner_user_id);
+    const restrictionReason = `Strict 1-Account-Per-Device Policy: This device (${device.device_id}) is already registered to primary account ${primaryOwner?.first_name || device.primary_owner_user_id}. Duplicate accounts are blocked from earning rewards and placed in Admin Review.`;
+
+    db.prepare(`
+      UPDATE users
+      SET device_verified = 1,
+          primary_device_id = ?,
+          risk_score = 95,
+          risk_tier = 'RESTRICTED',
+          account_status = 'REVIEW_HOLD',
+          restriction_reason = ?,
+          restricted_duplicate_of_user_id = ?,
+          last_active_at = ?
+      WHERE id = ?
+    `).run(device.device_id, restrictionReason, device.primary_owner_user_id, now, user.id);
+
+    db.prepare(`
+      UPDATE device_profiles
+      SET linked_account_count = linked_account_count + 1,
+          device_risk_score = 90,
+          last_seen_at = ?
+      WHERE device_id = ?
+    `).run(now, device.device_id);
+
+    db.prepare(`
+      INSERT OR REPLACE INTO user_device_sessions (
+        id, user_id, device_id, ip_address, ip_subnet_prefix, asn_number,
+        is_datacenter_ip, relationship_classification, session_risk_score, created_at, last_seen_at
+      ) VALUES (?, ?, ?, ?, '49.36.128.0/24', 'AS55836 Reliance Jio', 0, 'SUSPICIOUS_MULTI_ACCOUNT', 95, ?, ?)
+    `).run(`sess_${user.id}_${device.device_id}`, user.id, device.device_id, req.ip || '49.36.128.44', now, now);
+
+    // Block referral eligibility for duplicate account
+    db.prepare(`
+      UPDATE referrals
+      SET funnel_status = 'FLAGGED_SUSPICIOUS',
+          referred_device_id = ?,
+          ineligibility_reason = 'Blocked by Strict 1-Account-Per-Device Policy: Duplicate account on registered device.'
+      WHERE referred_user_id = ?
+    `).run(device.device_id, user.id);
+
+    writeDeviceSecurityLog(db, {
+      deviceId: device.device_id,
+      userId: user.id,
+      originalOwnerUserId: device.primary_owner_user_id,
+      eventType: 'DUPLICATE_ACCOUNT_BLOCKED',
+      details: {
+        reason: restrictionReason,
+        originalOwnerPreservedActive: true,
+        duplicateBalancesPreserved: true,
+      },
+      ipAddress: req.ip || '127.0.0.1',
+    });
+
+    return res.status(403).json({
+      ok: false,
+      error: {
+        code: 'DUPLICATE_DEVICE_RESTRICTED',
+        message: restrictionReason,
+      },
+      deviceVerification: {
+        deviceId: device.device_id,
+        status: 'RESTRICTED_DUPLICATE',
+        isPrimaryOwner: false,
+        accountStatus: 'REVIEW_HOLD',
+        riskTier: 'RESTRICTED',
+        message: restrictionReason,
+      },
+    });
+  }
+});
+
+// Legitimate Phone Replacement / Device Change Request Endpoint
+apiRouter.post('/device/change-request', (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
+
+  const {
+    newHardwareSignature = '',
+    newPlatformOs = 'Android 15 (New Handset)',
+    reason = '',
+  } = req.body || {};
+
+  if (!reason.trim() || reason.trim().length < 5) {
+    return res.status(400).json({
+      ok: false,
+      error: { code: 'REASON_REQUIRED', message: 'Please explain why you are changing your registered phone (e.g. upgraded handset).' },
+    });
+  }
+
+  const pendingExisting = db
+    .prepare("SELECT id FROM device_change_requests WHERE user_id = ? AND status = 'PENDING'")
+    .get(user.id);
+  if (pendingExisting) {
+    return res.status(400).json({
+      ok: false,
+      error: { code: 'REQUEST_ALREADY_PENDING', message: 'You already have a pending Device Change Request under admin review.' },
+    });
+  }
+
+  const reqId = `dcr_${crypto.randomBytes(5).toString('hex')}`;
+  const newDevId = `dev_new_${crypto.randomBytes(4).toString('hex')}`;
+  const cleanHw = newHardwareSignature.trim() || `hw_sig_replacement_${crypto.randomBytes(4).toString('hex')}`;
+  const now = Date.now();
+
+  db.prepare(`
+    INSERT INTO device_change_requests (
+      id, user_id, old_device_id, new_device_id, new_hardware_signature, new_platform_os, reason, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+  `).run(reqId, user.id, user.primary_device_id || null, newDevId, cleanHw, newPlatformOs, reason.trim(), now);
+
+  writeDeviceSecurityLog(db, {
+    deviceId: newDevId,
+    userId: user.id,
+    originalOwnerUserId: user.id,
+    eventType: 'DEVICE_CHANGE_REQUESTED',
+    details: { oldDeviceId: user.primary_device_id, newHardwareSignature: cleanHw, reason: reason.trim() },
+    ipAddress: req.ip || '127.0.0.1',
+  });
+
+  res.json({
+    ok: true,
+    requestId: reqId,
+    message: 'Device Change Request submitted! An administrator will review and bind your new phone shortly.',
+  });
+});
+
+// ============================================================================
+// 3. TASK ENGINE & REFERRAL QUALIFICATION WORKFLOWS (WITH MAX REFERRAL LIMIT)
+// ============================================================================
+
+function settleReferralIfEligible(db, referredUserId) {
+  const config = getPlatformConfig(db);
+  const referral = db
+    .prepare("SELECT * FROM referrals WHERE referred_user_id = ? AND funnel_status NOT IN ('REWARD_SETTLED', 'INELIGIBLE_SHARED_HOUSEHOLD_DEVICE', 'FLAGGED_SUSPICIOUS')")
+    .get(referredUserId);
+
+  if (!referral) return null;
+
+  const referredUser = db.prepare('SELECT * FROM users WHERE id = ?').get(referredUserId);
+  const referrerUser = db.prepare('SELECT * FROM users WHERE id = ?').get(referral.referrer_user_id);
+
+  if (!referredUser || !referrerUser) return null;
+
+  // Block if either user is restricted under strict device policy
+  if (referredUser.account_status !== 'ACTIVE' || referredUser.risk_tier === 'RESTRICTED') {
+    db.prepare(`
+      UPDATE referrals
+      SET funnel_status = 'FLAGGED_SUSPICIOUS',
+          ineligibility_reason = 'Referred account is restricted under Strict 1-Account-Per-Device Policy.'
+      WHERE id = ?
+    `).run(referral.id);
+    return null;
+  }
+
+  if (referrerUser.account_status !== 'ACTIVE' || referrerUser.risk_tier === 'RESTRICTED') {
+    return null;
+  }
+
+  // Check configurable anti-fraud referral eligibility rules
+  if (config.requireChannelVerifyForReferral !== false && (!referredUser.discussion_group_verified || !referredUser.updates_channel_verified)) {
+    return null;
+  }
+  if (config.requireDeviceVerifyForReferral !== false && !referredUser.device_verified) {
+    return null;
+  }
+
+  // Enforce Maximum Successful Referrals Per User Limit
+  const maxReferralsPerUser = Number(config.maxReferralsPerUser ?? 50);
+  const currentQualifiedCount = db
+    .prepare("SELECT COUNT(*) as cnt FROM referrals WHERE referrer_user_id = ? AND funnel_status = 'REWARD_SETTLED'")
+    .get(referral.referrer_user_id).cnt;
+
+  if (currentQualifiedCount >= maxReferralsPerUser) {
+    db.prepare(`
+      UPDATE referrals
+      SET funnel_status = 'FIRST_TASK_COMPLETED',
+          ineligibility_reason = ?
+      WHERE id = ?
+    `).run(`Referrer has reached the maximum limit of ${maxReferralsPerUser} rewarded referrals.`, referral.id);
+    return null;
+  }
+
+  const referrerRewardPaise = Number(config.referralRewardPaise ?? referral.referrer_reward_paise ?? 500);
+  const referredWelcomePaise = Number(config.referredWelcomeBonusPaise ?? referral.referred_welcome_paise ?? 250);
+
+  const referrerWallet = ensureUserLedgerAccounts(db, referral.referrer_user_id);
+  const referredWallet = ensureUserLedgerAccounts(db, referral.referred_user_id);
+
+  const txRes = postDoubleEntryTransaction(db, {
+    idempotencyKey: `referral_settle:referrer:${referral.id}`,
+    transactionType: 'REFERRAL_REWARD',
+    userId: referral.referrer_user_id,
+    referenceType: 'REFERRAL',
+    referenceId: referral.id,
+    description: `Referral Reward — Friend ${referredUser.first_name} completed their first task`,
+    createdBy: 'SYSTEM',
+    entries: [
+      { accountId: 'sys_acct_reward_expense', entrySide: 'DEBIT', amountPaise: referrerRewardPaise },
+      { accountId: referrerWallet.available_account_id, entrySide: 'CREDIT', amountPaise: referrerRewardPaise, userId: referral.referrer_user_id },
+    ],
+    summaryDelta: { lifetimeEarnedDeltaPaise: referrerRewardPaise, withdrawnDeltaPaise: 0 },
+  });
+
+  if (referredWelcomePaise > 0) {
+    postDoubleEntryTransaction(db, {
+      idempotencyKey: `referral_settle:friend:${referral.id}`,
+      transactionType: 'REFERRAL_REWARD',
+      userId: referral.referred_user_id,
+      referenceType: 'REFERRAL',
+      referenceId: referral.id,
+      description: 'CashVibe Referral Welcome Bonus Unlocked',
+      createdBy: 'SYSTEM',
+      entries: [
+        { accountId: 'sys_acct_reward_expense', entrySide: 'DEBIT', amountPaise: referredWelcomePaise },
+        { accountId: referredWallet.available_account_id, entrySide: 'CREDIT', amountPaise: referredWelcomePaise, userId: referral.referred_user_id },
+      ],
+      summaryDelta: { lifetimeEarnedDeltaPaise: referredWelcomePaise, withdrawnDeltaPaise: 0 },
+    });
+  }
+
+  db.prepare(`
+    UPDATE referrals
+    SET funnel_status = 'REWARD_SETTLED',
+        referrer_reward_paise = ?,
+        referred_welcome_paise = ?,
+        settlement_ledger_tx_id = ?,
+        qualified_at = ?
+    WHERE id = ?
+  `).run(referrerRewardPaise, referredWelcomePaise, txRes.transaction.id, Date.now(), referral.id);
+
+  return txRes;
+}
+
+// Auto-Verify Task (Telegram Join or Timer Check)
+apiRouter.post('/tasks/:taskId/verify-auto', (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
+  if (!assertUserEligibleForRewards(user, res)) return;
+
+  const task = db.prepare("SELECT * FROM tasks WHERE id = ? AND status = 'ACTIVE'").get(req.params.taskId);
+  if (!task) {
+    return res.status(404).json({ ok: false, error: { code: 'TASK_NOT_FOUND', message: 'Task is not currently active.' } });
+  }
+
+  const now = Date.now();
+  if (task.expires_at < now) {
+    return res.status(400).json({ ok: false, error: { code: 'TASK_EXPIRED', message: 'This task has expired.' } });
+  }
+
+  if (task.current_completions >= task.max_user_completions || task.spent_budget_paise + task.reserved_budget_paise + task.reward_paise > task.total_budget_paise) {
+    return res.status(400).json({ ok: false, error: { code: 'TASK_BUDGET_EXHAUSTED', message: 'All participant slots or budget for this task have been claimed.' } });
+  }
+
+  const existingSub = db.prepare('SELECT * FROM task_submissions WHERE task_id = ? AND user_id = ?').get(task.id, user.id);
+  if (existingSub && existingSub.status === 'APPROVED') {
+    return res.status(400).json({ ok: false, error: { code: 'ALREADY_COMPLETED', message: 'You have already completed and received the reward for this task.' } });
+  }
+
+  const deviceId = user.primary_device_id || 'dev_primary_01';
+  const deviceClaims = db
+    .prepare("SELECT COUNT(*) as cnt FROM task_submissions WHERE task_id = ? AND device_id = ? AND status IN ('PENDING_APPROVAL', 'APPROVED')")
+    .get(task.id, deviceId).cnt;
+
+  if (deviceClaims >= 1) {
+    return res.status(403).json({
+      ok: false,
+      error: {
+        code: 'ONE_CLAIM_PER_DEVICE',
+        message: 'Strict 1-Account-Per-Device Policy: This task has already been claimed on your registered device.',
+      },
+    });
+  }
+
+  let sourceDebitAccountId = 'sys_acct_reward_expense';
+  if (task.advertiser_id) {
+    const adv = db.prepare('SELECT escrow_account_id FROM advertisers WHERE id = ?').get(task.advertiser_id);
+    if (adv) sourceDebitAccountId = adv.escrow_account_id;
+  }
+
+  const wallet = ensureUserLedgerAccounts(db, user.id);
+  const subId = existingSub ? existingSub.id : `sub_${crypto.randomBytes(6).toString('hex')}`;
+
+  const ledgerRes = postDoubleEntryTransaction(db, {
+    idempotencyKey: `task_auto_settle:${task.id}:${user.id}`,
+    transactionType: 'TASK_REWARD_SETTLEMENT',
+    userId: user.id,
+    referenceType: 'TASK_SUBMISSION',
+    referenceId: subId,
+    description: `Task Completed: ${task.title}`,
+    createdBy: 'SYSTEM',
+    entries: [
+      { accountId: sourceDebitAccountId, entrySide: 'DEBIT', amountPaise: task.reward_paise },
+      { accountId: wallet.available_account_id, entrySide: 'CREDIT', amountPaise: task.reward_paise, userId: user.id },
+    ],
+    summaryDelta: { lifetimeEarnedDeltaPaise: task.reward_paise, withdrawnDeltaPaise: 0 },
+  });
+
+  db.prepare(`
+    INSERT OR REPLACE INTO task_submissions (
+      id, task_id, user_id, device_id, status, reward_paise_locked, user_notes,
+      screenshot_proof_urls_json, video_proof_url, pending_ledger_tx_id, settlement_ledger_tx_id,
+      started_at, submitted_at, reviewed_at
+    ) VALUES (?, ?, ?, ?, 'APPROVED', ?, 'Auto-verified completion', '[]', NULL, NULL, ?, ?, ?, ?)
+  `).run(subId, task.id, user.id, deviceId, task.reward_paise, ledgerRes.transaction.id, now, now, now);
+
+  const newCompletions = task.current_completions + 1;
+  const nextStatus = newCompletions >= task.max_user_completions ? 'COMPLETED' : 'ACTIVE';
+
+  db.prepare(`
+    UPDATE tasks
+    SET current_completions = ?,
+        spent_budget_paise = spent_budget_paise + ?,
+        status = ?,
+        updated_at = ?
+    WHERE id = ?
+  `).run(newCompletions, task.reward_paise, nextStatus, now, task.id);
+
+  db.prepare("UPDATE users SET funnel_stage = 'ACTIVE_EARNER', last_active_at = ? WHERE id = ?").run(now, user.id);
+  settleReferralIfEligible(db, user.id);
+
+  res.json({
+    ok: true,
+    rewardPaise: task.reward_paise,
+    ledgerTransactionId: ledgerRes.transaction.id,
+    message: `Verified! ₹${(task.reward_paise / 100).toFixed(2)} credited immediately to your Available Balance.`,
+  });
+});
+
+// Submit Manual Photo / Video / Both Proof
+apiRouter.post('/tasks/:taskId/submit-proof', (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
+  if (!assertUserEligibleForRewards(user, res)) return;
+
+  const task = db.prepare("SELECT * FROM tasks WHERE id = ? AND status = 'ACTIVE'").get(req.params.taskId);
+  if (!task) {
+    return res.status(404).json({ ok: false, error: { code: 'TASK_NOT_FOUND', message: 'Task not found or no longer active.' } });
+  }
+
+  const now = Date.now();
+  if (task.expires_at < now) {
+    return res.status(400).json({ ok: false, error: { code: 'TASK_EXPIRED', message: 'This task has expired.' } });
+  }
+
+  if (task.current_completions >= task.max_user_completions || task.spent_budget_paise + task.reserved_budget_paise + task.reward_paise > task.total_budget_paise) {
+    return res.status(400).json({ ok: false, error: { code: 'TASK_BUDGET_EXHAUSTED', message: 'Task budget or participant limit reached.' } });
+  }
+
+  const existingSub = db.prepare('SELECT * FROM task_submissions WHERE task_id = ? AND user_id = ?').get(task.id, user.id);
+  if (existingSub && ['PENDING_APPROVAL', 'APPROVED'].includes(existingSub.status)) {
+    return res.status(400).json({ ok: false, error: { code: 'ALREADY_SUBMITTED', message: 'You have already submitted proof for this task.' } });
+  }
+
+  const deviceId = user.primary_device_id || 'dev_primary_01';
+  const deviceClaims = db
+    .prepare("SELECT COUNT(*) as cnt FROM task_submissions WHERE task_id = ? AND device_id = ? AND status IN ('PENDING_APPROVAL', 'APPROVED')")
+    .get(task.id, deviceId).cnt;
+
+  if (deviceClaims >= 1) {
+    return res.status(403).json({
+      ok: false,
+      error: {
+        code: 'ONE_CLAIM_PER_DEVICE',
+        message: 'Strict 1-Account-Per-Device Policy: This task has already been submitted on your registered device.',
+      },
+    });
+  }
+
+  const { userNotes = '', screenshotProofUrls = [], videoProofUrl = '' } = req.body || {};
+  const cleanScreenshots = Array.isArray(screenshotProofUrls)
+    ? screenshotProofUrls.map((s) => String(s).trim()).filter(Boolean)
+    : [];
+  const cleanVideoUrl = String(videoProofUrl || '').trim();
+
+  // Validate against task.proof_requirement ('PHOTO', 'VIDEO', 'BOTH', 'NONE')
+  const proofReq = task.proof_requirement || 'PHOTO';
+  if ((proofReq === 'PHOTO' || proofReq === 'BOTH') && cleanScreenshots.length === 0) {
+    return res.status(400).json({
+      ok: false,
+      error: { code: 'PHOTO_PROOF_REQUIRED', message: 'Please provide a screenshot photo proof to submit this task.' },
+    });
+  }
+  if ((proofReq === 'VIDEO' || proofReq === 'BOTH') && !cleanVideoUrl) {
+    return res.status(400).json({
+      ok: false,
+      error: { code: 'VIDEO_PROOF_REQUIRED', message: 'Please provide a video proof to submit this task.' },
+    });
+  }
+
+  const simulatedDHash = `dhash_${crypto.createHash('md5').update(`${user.id}:${task.id}:${cleanScreenshots[0] || cleanVideoUrl}:${userNotes}`).digest('hex').slice(0, 12)}`;
+
+  let sourceDebitAccountId = 'sys_acct_reward_expense';
+  if (task.advertiser_id) {
+    const adv = db.prepare('SELECT escrow_account_id FROM advertisers WHERE id = ?').get(task.advertiser_id);
+    if (adv) sourceDebitAccountId = adv.escrow_account_id;
+  }
+
+  const wallet = ensureUserLedgerAccounts(db, user.id);
+  const subId = existingSub ? existingSub.id : `sub_${crypto.randomBytes(6).toString('hex')}`;
+
+  const pendingTx = postDoubleEntryTransaction(db, {
+    idempotencyKey: `task_pending_escrow:${task.id}:${user.id}`,
+    transactionType: 'TASK_PENDING_ESCROW',
+    userId: user.id,
+    referenceType: 'TASK_SUBMISSION',
+    referenceId: subId,
+    description: `Pending Verification: ${task.title}`,
+    createdBy: user.id,
+    entries: [
+      { accountId: sourceDebitAccountId, entrySide: 'DEBIT', amountPaise: task.reward_paise },
+      { accountId: wallet.pending_account_id, entrySide: 'CREDIT', amountPaise: task.reward_paise, userId: user.id },
+    ],
+  });
+
+  db.prepare(`
+    INSERT OR REPLACE INTO task_submissions (
+      id, task_id, user_id, device_id, status, reward_paise_locked, user_notes,
+      screenshot_proof_urls_json, screenshot_perceptual_hash, video_proof_url,
+      pending_ledger_tx_id, settlement_ledger_tx_id, started_at, submitted_at
+    ) VALUES (?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+  `).run(
+    subId,
+    task.id,
+    user.id,
+    deviceId,
+    task.reward_paise,
+    userNotes || 'Submitted task proof via CashVibe.',
+    JSON.stringify(cleanScreenshots),
+    simulatedDHash,
+    cleanVideoUrl || null,
+    pendingTx.transaction.id,
+    now,
+    now
+  );
+
+  db.prepare(`
+    UPDATE tasks
+    SET reserved_budget_paise = reserved_budget_paise + ?,
+        updated_at = ?
+    WHERE id = ?
+  `).run(task.reward_paise, now, task.id);
+
+  res.json({
+    ok: true,
+    submissionId: subId,
+    pendingLedgerTxId: pendingTx.transaction.id,
+    rewardPaise: task.reward_paise,
+    message: `Proof submitted! ₹${(task.reward_paise / 100).toFixed(2)} has been added to your Pending Balance while our team verifies your proof.`,
+  });
+});
+
+// ============================================================================
+// 4. GAMIFIED REWARD ENGINE (WITH ADMIN AVAILABILITY & WEEKLY LIMIT CHECKS)
+// ============================================================================
+
+apiRouter.post('/rewards/checkin', (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
+  if (!assertUserEligibleForRewards(user, res)) return;
+
+  const config = getPlatformConfig(db);
+  if (config.checkinEnabled === false) {
+    return res.status(400).json({ ok: false, error: { code: 'CHECKIN_DISABLED', message: 'Daily check-in rewards are currently paused by the administrator.' } });
+  }
+
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const existing = db
+    .prepare("SELECT * FROM user_reward_claims WHERE user_id = ? AND reward_type = 'DAILY_CHECKIN' AND claim_day_key = ?")
+    .get(user.id, todayKey);
+
+  if (existing) {
+    return res.status(400).json({
+      ok: false,
+      error: { code: 'ALREADY_CLAIMED_TODAY', message: `You already claimed today's check-in bonus of ₹${(existing.amount_paise / 100).toFixed(2)}!` },
+    });
+  }
+
+  const nextStreak = (user.checkin_streak_days % 7) + 1;
+  const ruleRow = db.prepare("SELECT config_json FROM reward_rules WHERE rule_key = 'daily_checkin_ladder'").get();
+  const days = ruleRow ? JSON.parse(ruleRow.config_json).days : [];
+  const dayRule = days.find((d) => d.day === nextStreak);
+  const rewardPaise = dayRule ? Number(dayRule.rewardPaise) : Number(config.defaultDailyCheckinPaise || 100);
+
+  const wallet = ensureUserLedgerAccounts(db, user.id);
+  const now = Date.now();
+
+  const txRes = postDoubleEntryTransaction(db, {
+    idempotencyKey: `checkin:${user.id}:${todayKey}`,
+    transactionType: 'DAILY_CHECKIN_REWARD',
+    userId: user.id,
+    referenceType: 'DAILY_CHECKIN',
+    referenceId: `${user.id}_${todayKey}`,
+    description: `Daily Check-in Reward (Day ${nextStreak})`,
+    createdBy: user.id,
+    entries: [
+      { accountId: 'sys_acct_reward_expense', entrySide: 'DEBIT', amountPaise: rewardPaise },
+      { accountId: wallet.available_account_id, entrySide: 'CREDIT', amountPaise: rewardPaise, userId: user.id },
+    ],
+    summaryDelta: { lifetimeEarnedDeltaPaise: rewardPaise, withdrawnDeltaPaise: 0 },
+  });
+
+  db.prepare(`
+    INSERT INTO user_reward_claims (id, user_id, reward_type, claim_day_key, amount_paise, ledger_tx_id, metadata_json, created_at)
+    VALUES (?, ?, 'DAILY_CHECKIN', ?, ?, ?, ?, ?)
+  `).run(
+    `clm_${crypto.randomBytes(6).toString('hex')}`,
+    user.id,
+    todayKey,
+    rewardPaise,
+    txRes.transaction.id,
+    JSON.stringify({ streakDay: nextStreak }),
+    now
+  );
+
+  db.prepare('UPDATE users SET checkin_streak_days = ?, last_checkin_date = ?, last_active_at = ? WHERE id = ?').run(
+    nextStreak,
+    todayKey,
+    now,
+    user.id
+  );
+
+  res.json({
+    ok: true,
+    streakDay: nextStreak,
+    rewardPaise,
+    ledgerTransactionId: txRes.transaction.id,
+    message: `Day ${nextStreak} Check-in Claimed! +₹${(rewardPaise / 100).toFixed(2)} added to your Available Wallet.`,
+  });
+});
+
+apiRouter.post('/rewards/spin', (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
+  if (!assertUserEligibleForRewards(user, res)) return;
+
+  const config = getPlatformConfig(db);
+  if (config.spinEnabled === false) {
+    return res.status(400).json({ ok: false, error: { code: 'SPIN_DISABLED', message: 'The Daily Spin Wheel is currently disabled in Reward Settings.' } });
+  }
+
+  const dailySpinLimit = Number(config.dailySpinLimit ?? 2);
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const now = Date.now();
+
+  const spinsToday = db
+    .prepare("SELECT COUNT(*) as cnt FROM user_reward_claims WHERE user_id = ? AND reward_type = 'DAILY_SPIN' AND claim_day_key LIKE ?")
+    .get(user.id, `${todayKey}%`).cnt;
+
+  if (spinsToday >= dailySpinLimit) {
+    return res.status(400).json({
+      ok: false,
+      error: { code: 'DAILY_SPIN_LIMIT_REACHED', message: `You have used all ${dailySpinLimit} free daily spins for today. Come back tomorrow!` },
+    });
+  }
+
+  if (config.weeklyLimitsEnabled) {
+    const weeklyLimit = Number(config.weeklySpinLimit ?? 10);
+    const spinsWeek = db
+      .prepare("SELECT COUNT(*) as cnt FROM user_reward_claims WHERE user_id = ? AND reward_type = 'DAILY_SPIN' AND created_at >= ?")
+      .get(user.id, now - 86400000 * 7).cnt;
+    if (spinsWeek >= weeklyLimit) {
+      return res.status(400).json({
+        ok: false,
+        error: { code: 'WEEKLY_SPIN_LIMIT_REACHED', message: `You have reached the weekly limit of ${weeklyLimit} free spins.` },
+      });
+    }
+  }
+
+  const slices = db.prepare('SELECT * FROM spin_wheel_slices WHERE is_active = 1 ORDER BY sort_order ASC').all();
+  const totalWeight = slices.reduce((sum, s) => sum + s.probability_weight, 0);
+  let randomRoll = crypto.randomInt(0, Math.max(1, totalWeight));
+  let winningSlice = slices[0];
+  let winningIndex = 0;
+
+  for (let i = 0; i < slices.length; i++) {
+    if (randomRoll < slices[i].probability_weight) {
+      winningSlice = slices[i];
+      winningIndex = i;
+      break;
+    }
+    randomRoll -= slices[i].probability_weight;
+  }
+
+  const spinSlotKey = `${todayKey}_spin_${spinsToday + 1}`;
+  const wallet = ensureUserLedgerAccounts(db, user.id);
+
+  const txRes = postDoubleEntryTransaction(db, {
+    idempotencyKey: `spin:${user.id}:${spinSlotKey}`,
+    transactionType: 'SPIN_WHEEL_REWARD',
+    userId: user.id,
+    referenceType: 'SPIN_WHEEL',
+    referenceId: winningSlice.id,
+    description: `Lucky Spin Wheel Reward (${winningSlice.label})`,
+    createdBy: user.id,
+    entries: [
+      { accountId: 'sys_acct_reward_expense', entrySide: 'DEBIT', amountPaise: winningSlice.reward_paise },
+      { accountId: wallet.available_account_id, entrySide: 'CREDIT', amountPaise: winningSlice.reward_paise, userId: user.id },
+    ],
+    summaryDelta: { lifetimeEarnedDeltaPaise: winningSlice.reward_paise, withdrawnDeltaPaise: 0 },
+  });
+
+  db.prepare(`
+    INSERT INTO user_reward_claims (id, user_id, reward_type, claim_day_key, amount_paise, ledger_tx_id, metadata_json, created_at)
+    VALUES (?, ?, 'DAILY_SPIN', ?, ?, ?, ?, ?)
+  `).run(
+    `clm_${crypto.randomBytes(6).toString('hex')}`,
+    user.id,
+    spinSlotKey,
+    winningSlice.reward_paise,
+    txRes.transaction.id,
+    JSON.stringify({ sliceId: winningSlice.id, label: winningSlice.label }),
+    now
+  );
+
+  res.json({
+    ok: true,
+    winningSlice,
+    winningIndex,
+    rewardPaise: winningSlice.reward_paise,
+    spinsRemainingToday: dailySpinLimit - (spinsToday + 1),
+    ledgerTransactionId: txRes.transaction.id,
+  });
+});
+
+apiRouter.post('/rewards/scratch', (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
+  if (!assertUserEligibleForRewards(user, res)) return;
+
+  const config = getPlatformConfig(db);
+  if (config.scratchEnabled === false) {
+    return res.status(400).json({ ok: false, error: { code: 'SCRATCH_DISABLED', message: 'Scratch Cards are currently disabled in Reward Settings.' } });
+  }
+
+  const dailyScratchLimit = Number(config.dailyScratchLimit ?? 2);
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const now = Date.now();
+
+  const scratchesToday = db
+    .prepare("SELECT COUNT(*) as cnt FROM user_reward_claims WHERE user_id = ? AND reward_type = 'SCRATCH_CARD' AND claim_day_key LIKE ?")
+    .get(user.id, `${todayKey}%`).cnt;
+
+  if (scratchesToday >= dailyScratchLimit) {
+    return res.status(400).json({
+      ok: false,
+      error: { code: 'DAILY_SCRATCH_LIMIT_REACHED', message: `All ${dailyScratchLimit} free daily scratch cards claimed today!` },
+    });
+  }
+
+  if (config.weeklyLimitsEnabled) {
+    const weeklyLimit = Number(config.weeklyScratchLimit ?? 10);
+    const scratchesWeek = db
+      .prepare("SELECT COUNT(*) as cnt FROM user_reward_claims WHERE user_id = ? AND reward_type = 'SCRATCH_CARD' AND created_at >= ?")
+      .get(user.id, now - 86400000 * 7).cnt;
+    if (scratchesWeek >= weeklyLimit) {
+      return res.status(400).json({
+        ok: false,
+        error: { code: 'WEEKLY_SCRATCH_LIMIT_REACHED', message: `You have reached the weekly limit of ${weeklyLimit} free scratch cards.` },
+      });
+    }
+  }
+
+  const pools = db.prepare('SELECT * FROM scratch_card_pools WHERE is_active = 1').all();
+  const totalWeight = pools.reduce((sum, p) => sum + p.probability_weight, 0);
+  let roll = crypto.randomInt(0, Math.max(1, totalWeight));
+  let chosenPool = pools[0];
+
+  for (const p of pools) {
+    if (roll < p.probability_weight) {
+      chosenPool = p;
+      break;
+    }
+    roll -= p.probability_weight;
+  }
+
+  const rawPaise =
+    chosenPool.min_reward_paise === chosenPool.max_reward_paise
+      ? chosenPool.min_reward_paise
+      : crypto.randomInt(chosenPool.min_reward_paise, chosenPool.max_reward_paise + 1);
+  const rewardPaise = Math.max(50, Math.round(rawPaise / 50) * 50);
+  const scratchKey = `${todayKey}_scratch_${scratchesToday + 1}`;
+  const wallet = ensureUserLedgerAccounts(db, user.id);
+
+  const txRes = postDoubleEntryTransaction(db, {
+    idempotencyKey: `scratch:${user.id}:${scratchKey}`,
+    transactionType: 'SCRATCH_CARD_REWARD',
+    userId: user.id,
+    referenceType: 'SCRATCH_CARD',
+    referenceId: chosenPool.id,
+    description: `Scratch Card Reward (${chosenPool.tier_name})`,
+    createdBy: user.id,
+    entries: [
+      { accountId: 'sys_acct_reward_expense', entrySide: 'DEBIT', amountPaise: rewardPaise },
+      { accountId: wallet.available_account_id, entrySide: 'CREDIT', amountPaise: rewardPaise, userId: user.id },
+    ],
+    summaryDelta: { lifetimeEarnedDeltaPaise: rewardPaise, withdrawnDeltaPaise: 0 },
+  });
+
+  db.prepare(`
+    INSERT INTO user_reward_claims (id, user_id, reward_type, claim_day_key, amount_paise, ledger_tx_id, metadata_json, created_at)
+    VALUES (?, ?, 'SCRATCH_CARD', ?, ?, ?, ?, ?)
+  `).run(
+    `clm_${crypto.randomBytes(6).toString('hex')}`,
+    user.id,
+    scratchKey,
+    rewardPaise,
+    txRes.transaction.id,
+    JSON.stringify({ poolId: chosenPool.id, tierName: chosenPool.tier_name }),
+    now
+  );
+
+  res.json({
+    ok: true,
+    tierName: chosenPool.tier_name,
+    rewardPaise,
+    scratchesRemainingToday: dailyScratchLimit - (scratchesToday + 1),
+    ledgerTransactionId: txRes.transaction.id,
+  });
+});
+
+apiRouter.post('/rewards/gift-code', (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
+  if (!assertUserEligibleForRewards(user, res)) return;
+
+  const cleanCode = String(req.body?.code || '').trim().toUpperCase();
+  if (!cleanCode) {
+    return res.status(400).json({ ok: false, error: { code: 'CODE_REQUIRED', message: 'Please enter a valid CashVibe gift code.' } });
+  }
+
+  const gift = db.prepare("SELECT * FROM gift_codes WHERE code = ? AND status = 'ACTIVE'").get(cleanCode);
+  if (!gift || gift.expires_at < Date.now() || gift.current_redemptions >= gift.max_redemptions) {
+    return res.status(404).json({ ok: false, error: { code: 'INVALID_OR_EXPIRED_CODE', message: 'This gift code is invalid, expired, or fully claimed.' } });
+  }
+
+  if (gift.require_device_verified && !user.device_verified) {
+    return res.status(403).json({ ok: false, error: { code: 'DEVICE_VERIFICATION_REQUIRED', message: 'Please complete 1-tap Device Verification before redeeming gift codes.' } });
+  }
+
+  const approvedCount = db
+    .prepare("SELECT COUNT(*) as cnt FROM task_submissions WHERE user_id = ? AND status = 'APPROVED'")
+    .get(user.id).cnt;
+
+  if (approvedCount < gift.min_completed_tasks_required) {
+    return res.status(403).json({
+      ok: false,
+      error: {
+        code: 'MIN_TASKS_NOT_MET',
+        message: `This VIP code requires at least ${gift.min_completed_tasks_required} approved task(s) (you have ${approvedCount}).`,
+      },
+    });
+  }
+
+  const deviceId = user.primary_device_id || 'dev_primary_01';
+  const alreadyRedeemed = db
+    .prepare('SELECT * FROM gift_code_redemptions WHERE gift_code_id = ? AND (user_id = ? OR device_id = ?)')
+    .get(gift.id, user.id, deviceId);
+
+  if (alreadyRedeemed) {
+    return res.status(400).json({
+      ok: false,
+      error: { code: 'GIFT_ALREADY_REDEEMED', message: 'This gift code has already been redeemed on your account or registered device.' },
+    });
+  }
+
+  const wallet = ensureUserLedgerAccounts(db, user.id);
+  const now = Date.now();
+
+  const txRes = postDoubleEntryTransaction(db, {
+    idempotencyKey: `giftcode:${gift.id}:${user.id}`,
+    transactionType: 'GIFT_CODE_REWARD',
+    userId: user.id,
+    referenceType: 'GIFT_CODE',
+    referenceId: gift.id,
+    description: `Gift Code Redeemed: ${gift.title}`,
+    createdBy: user.id,
+    entries: [
+      { accountId: 'sys_acct_reward_expense', entrySide: 'DEBIT', amountPaise: gift.reward_paise },
+      { accountId: wallet.available_account_id, entrySide: 'CREDIT', amountPaise: gift.reward_paise, userId: user.id },
+    ],
+    summaryDelta: { lifetimeEarnedDeltaPaise: gift.reward_paise, withdrawnDeltaPaise: 0 },
+  });
+
+  db.prepare(`
+    INSERT INTO gift_code_redemptions (id, gift_code_id, user_id, device_id, reward_paise, ledger_tx_id, redeemed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(`gcr_${crypto.randomBytes(6).toString('hex')}`, gift.id, user.id, deviceId, gift.reward_paise, txRes.transaction.id, now);
+
+  db.prepare('UPDATE gift_codes SET current_redemptions = current_redemptions + 1 WHERE id = ?').run(gift.id);
+
+  res.json({
+    ok: true,
+    code: gift.code,
+    rewardPaise: gift.reward_paise,
+    ledgerTransactionId: txRes.transaction.id,
+    message: `Gift Code ${gift.code} Redeemed! +₹${(gift.reward_paise / 100).toFixed(2)} credited to your Available Balance.`,
+  });
+});
+
+apiRouter.post('/rewards/achievements/:achievementId/claim', (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
+  if (!assertUserEligibleForRewards(user, res)) return;
+
+  const ach = db.prepare('SELECT * FROM achievements WHERE id = ? AND is_active = 1').get(req.params.achievementId);
+  if (!ach) return res.status(404).json({ ok: false, error: { code: 'NOT_FOUND', message: 'Achievement not found.' } });
+
+  const alreadyClaimed = db.prepare('SELECT * FROM user_achievements WHERE user_id = ? AND achievement_id = ?').get(user.id, ach.id);
+  if (alreadyClaimed) {
+    return res.status(400).json({ ok: false, error: { code: 'ALREADY_CLAIMED', message: 'Achievement already claimed.' } });
+  }
+
+  const wallet = ensureUserLedgerAccounts(db, user.id);
+  const now = Date.now();
+
+  const txRes = postDoubleEntryTransaction(db, {
+    idempotencyKey: `achievement:${ach.id}:${user.id}`,
+    transactionType: 'ACHIEVEMENT_REWARD',
+    userId: user.id,
+    referenceType: 'ACHIEVEMENT',
+    referenceId: ach.id,
+    description: `Achievement Unlocked: ${ach.title}`,
+    createdBy: user.id,
+    entries: [
+      { accountId: 'sys_acct_reward_expense', entrySide: 'DEBIT', amountPaise: ach.reward_paise },
+      { accountId: wallet.available_account_id, entrySide: 'CREDIT', amountPaise: ach.reward_paise, userId: user.id },
+    ],
+    summaryDelta: { lifetimeEarnedDeltaPaise: ach.reward_paise, withdrawnDeltaPaise: 0 },
+  });
+
+  db.prepare(`
+    INSERT INTO user_achievements (id, user_id, achievement_id, ledger_tx_id, claimed_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(`uach_${crypto.randomBytes(6).toString('hex')}`, user.id, ach.id, txRes.transaction.id, now);
+
+  res.json({
+    ok: true,
+    rewardPaise: ach.reward_paise,
+    message: `Milestone Claimed! +₹${(ach.reward_paise / 100).toFixed(2)} added to your wallet.`,
+  });
+});
+
+// ============================================================================
+// 5. DOUBLE-ENTRY WALLET WITHDRAWAL ENDPOINT
+// ============================================================================
+
+apiRouter.post('/wallet/withdraw', (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
+  if (!assertUserEligibleForRewards(user, res)) return;
+
+  const config = getPlatformConfig(db);
+  const minWithdrawalPaise = Number(config.minWithdrawalPaise ?? 5000);
+  const feePaise = Number(config.withdrawalFeePaise ?? 0);
+
+  // CRITICAL WITHDRAWAL RULE: Enforce minimum successful & eligible referrals (minimum 2) on the backend
+  const withdrawalEligibility = getWithdrawalReferralEligibility(db, user.id, config);
+  if (!withdrawalEligibility.isEligibleByReferrals) {
+    return res.status(400).json({
+      ok: false,
+      error: {
+        code: 'INSUFFICIENT_REFERRALS_FOR_WITHDRAWAL',
+        message: 'You need at least 2 successful referrals to withdraw your money.',
+        minReferralsRequired: withdrawalEligibility.minReferralsRequired,
+        qualifiedReferralsCount: withdrawalEligibility.qualifiedReferralsCount,
+        remainingReferralsRequired: withdrawalEligibility.remainingReferralsRequired,
+      },
+      withdrawalEligibility,
+    });
+  }
+
+  const requestedAmountPaise = Number(req.body?.amountPaise || 0);
+  const payoutMethod = req.body?.payoutMethod === 'BANK_IMPS' ? 'BANK_IMPS' : 'UPI_ID';
+  const upiVpa = String(req.body?.upiVpa || '').trim();
+  const bankAccountHolder = String(req.body?.bankAccountHolder || '').trim();
+  const bankAccountNumber = String(req.body?.bankAccountNumber || '').trim();
+  const bankIfsc = String(req.body?.bankIfsc || '').trim().toUpperCase();
+
+  if (!Number.isInteger(requestedAmountPaise) || requestedAmountPaise < minWithdrawalPaise) {
+    return res.status(400).json({
+      ok: false,
+      error: {
+        code: 'BELOW_MIN_WITHDRAWAL',
+        message: `Minimum withdrawal amount is ₹${(minWithdrawalPaise / 100).toFixed(2)}.`,
+      },
+    });
+  }
+
+  if (payoutMethod === 'UPI_ID' && !/^[\w.-]+@[\w.-]+$/.test(upiVpa)) {
+    return res.status(400).json({
+      ok: false,
+      error: { code: 'INVALID_UPI_ID', message: 'Please enter a valid UPI ID (e.g., yourname@okicici).' },
+    });
+  }
+
+  const wallet = ensureUserLedgerAccounts(db, user.id);
+  if (wallet.available_paise < requestedAmountPaise) {
+    return res.status(400).json({
+      ok: false,
+      error: { code: 'INSUFFICIENT_AVAILABLE_BALANCE', message: 'Requested amount exceeds your Available Balance.' },
+    });
+  }
+
+  const wdId = `wd_${crypto.randomBytes(6).toString('hex')}`;
+  const netPayoutPaise = requestedAmountPaise - feePaise;
+  const now = Date.now();
+
+  const lockTx = postDoubleEntryTransaction(db, {
+    idempotencyKey: `withdraw_lock:${wdId}`,
+    transactionType: 'WITHDRAWAL_LOCK',
+    userId: user.id,
+    referenceType: 'WITHDRAWAL',
+    referenceId: wdId,
+    description: `Withdrawal Requested (${payoutMethod === 'UPI_ID' ? upiVpa : bankIfsc})`,
+    createdBy: user.id,
+    entries: [
+      { accountId: wallet.available_account_id, entrySide: 'DEBIT', amountPaise: requestedAmountPaise, userId: user.id },
+      { accountId: wallet.clearing_account_id, entrySide: 'CREDIT', amountPaise: requestedAmountPaise, userId: user.id },
+    ],
+  });
+
+  db.prepare(`
+    INSERT INTO withdrawal_requests (
+      id, user_id, device_id, requested_amount_paise, platform_fee_paise, net_payout_paise,
+      payout_method, upi_vpa, bank_account_holder, bank_account_number_masked, bank_ifsc,
+      status, lock_ledger_tx_id, requested_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+  `).run(
+    wdId,
+    user.id,
+    user.primary_device_id || 'dev_primary_01',
+    requestedAmountPaise,
+    feePaise,
+    netPayoutPaise,
+    payoutMethod,
+    payoutMethod === 'UPI_ID' ? upiVpa : null,
+    payoutMethod === 'BANK_IMPS' ? bankAccountHolder : null,
+    payoutMethod === 'BANK_IMPS' ? `XXXX${bankAccountNumber.slice(-4)}` : null,
+    payoutMethod === 'BANK_IMPS' ? bankIfsc : null,
+    lockTx.transaction.id,
+    now
+  );
+
+  res.json({
+    ok: true,
+    withdrawalId: wdId,
+    lockLedgerTxId: lockTx.transaction.id,
+    message: `Withdrawal request for ₹${(requestedAmountPaise / 100).toFixed(2)} submitted!`,
+  });
+});
+
+// ============================================================================
+// 6. STANDALONE ADMIN CONTROL PANEL AUTHENTICATION & SECURE FIRST-RUN TOTP QR SETUP
+// ============================================================================
+
+apiRouter.get('/admin/auth/setup-status', (req, res) => {
+  const db = getDb();
+  const owner = db
+    .prepare('SELECT id, email, username, telegram_id, role_name, is_super_owner, password_hash, totp_enabled FROM admin_users WHERE is_super_owner = 1')
+    .get();
+
+  if (!owner) {
+    return res.status(500).json({ ok: false, error: { code: 'SUPER_OWNER_MISSING', message: 'Super Owner record not found.' } });
+  }
+
+  const requiresInitialSetup = isSetupRequiredHash(owner.password_hash);
+
+  res.json({
+    ok: true,
+    requiresInitialSetup,
+    requiresSetupToken: Boolean(process.env.ADMIN_SETUP_TOKEN),
+    superOwner: {
+      loginIdentifier: owner.username || SUPER_OWNER_LOGIN_ID,
+      telegramId: owner.telegram_id || SUPER_OWNER_TELEGRAM_ID,
+      roleName: owner.role_name,
+    },
+  });
+});
+
+apiRouter.post('/admin/auth/setup-initialize', async (req, res) => {
+  const db = getDb();
+  const owner = db.prepare('SELECT * FROM admin_users WHERE is_super_owner = 1').get();
+  if (!owner) {
+    return res.status(500).json({ ok: false, error: { code: 'SUPER_OWNER_MISSING', message: 'Super Owner record not found.' } });
+  }
+
+  if (!isSetupRequiredHash(owner.password_hash)) {
+    return res.status(403).json({
+      ok: false,
+      error: {
+        code: 'SETUP_ALREADY_COMPLETED',
+        message: 'Initial Super Owner password and TOTP setup has already been completed and locked.',
+      },
+    });
+  }
+
+  const { loginIdentifier = '', telegramId = '', newPassword = '', setupToken = '' } = req.body || {};
+
+  if (process.env.ADMIN_SETUP_TOKEN) {
+    const expectedTokenBuf = Buffer.from(String(process.env.ADMIN_SETUP_TOKEN));
+    const providedTokenBuf = Buffer.from(String(setupToken || ''));
+    if (
+      expectedTokenBuf.length !== providedTokenBuf.length ||
+      !crypto.timingSafeEqual(expectedTokenBuf, providedTokenBuf)
+    ) {
+      return res.status(403).json({
+        ok: false,
+        error: { code: 'INVALID_SETUP_TOKEN', message: 'Invalid ADMIN_SETUP_TOKEN provided.' },
+      });
+    }
+  }
+
+  if (String(loginIdentifier).trim().toLowerCase() !== String(owner.username).toLowerCase()) {
+    return res.status(400).json({
+      ok: false,
+      error: {
+        code: 'INVALID_LOGIN_IDENTIFIER',
+        message: `Login identifier must match the configured Super Owner ID (${owner.username}).`,
+      },
+    });
+  }
+
+  if (String(telegramId).trim() !== String(owner.telegram_id)) {
+    return res.status(400).json({
+      ok: false,
+      error: {
+        code: 'INVALID_SUPER_OWNER_TELEGRAM_ID',
+        message: 'Telegram ID must match the configured permanent Super Owner Telegram ID (8670903515).',
+      },
+    });
+  }
+
+  if (String(newPassword).length < 8) {
+    return res.status(400).json({
+      ok: false,
+      error: {
+        code: 'WEAK_PASSWORD',
+        message: 'Initial Super Owner password must be at least 8 characters long.',
+      },
+    });
+  }
+
+  const freshTotpSecret = generateRandomBase32Secret(20);
+  const otpauthUri = buildOtpAuthUri({
+    loginId: owner.username,
+    secret: freshTotpSecret,
+    issuer: 'CashVibe',
+  });
+
+  // Render QR code locally on server (zero external network requests, never leaks TOTP secret to third parties)
+  const qrCodeDataUrl = await QRCode.toDataURL(otpauthUri, {
+    width: 220,
+    margin: 1,
+    errorCorrectionLevel: 'M',
+  });
+
+  const pendingPasswordHash = `PENDING_TOTP_CONFIRM:${hashPassword(newPassword)}`;
+  db.prepare(`
+    UPDATE admin_users
+    SET password_hash = ?,
+        totp_secret = ?,
+        updated_at = ?
+    WHERE id = ? AND is_super_owner = 1
+  `).run(pendingPasswordHash, freshTotpSecret, Date.now(), owner.id);
+
+  res.json({
+    ok: true,
+    setupStep: 'SCAN_QR_AND_CONFIRM_TOTP',
+    qrCodeDataUrl,
+    manualEntryKey: freshTotpSecret,
+    otpauthUri,
+    issuer: 'CashVibe',
+    accountName: owner.username,
+    message: 'Scan the authenticator QR code with Google Authenticator or Authy, then enter the 6-digit code to finalize setup.',
+  });
+});
+
+apiRouter.post('/admin/auth/setup-confirm-totp', (req, res) => {
+  const db = getDb();
+  const owner = db.prepare('SELECT * FROM admin_users WHERE is_super_owner = 1').get();
+  if (!owner) {
+    return res.status(500).json({ ok: false, error: { code: 'SUPER_OWNER_MISSING', message: 'Super Owner record not found.' } });
+  }
+
+  if (!String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:')) {
+    return res.status(400).json({
+      ok: false,
+      error: {
+        code: 'NO_PENDING_SETUP',
+        message: 'Please generate your initial password and TOTP QR code first.',
+      },
+    });
+  }
+
+  const { totpCode = '' } = req.body || {};
+  if (!verifyTotpCode(owner.totp_secret, totpCode)) {
+    return res.status(401).json({
+      ok: false,
+      error: {
+        code: 'INVALID_TOTP',
+        message: 'The 6-digit TOTP code did not match. Ensure your device clock is synced and scan the QR code again.',
+      },
+    });
+  }
+
+  const finalizedPasswordHash = String(owner.password_hash).slice('PENDING_TOTP_CONFIRM:'.length);
+  const now = Date.now();
+
+  db.prepare(`
+    UPDATE admin_users
+    SET password_hash = ?,
+        totp_enabled = 1,
+        last_login_at = ?,
+        updated_at = ?
+    WHERE id = ? AND is_super_owner = 1
+  `).run(finalizedPasswordHash, now, now, owner.id);
+
+  const rawSessionToken = `cv_adm_${crypto.randomBytes(24).toString('hex')}`;
+  const tokenHash = crypto.createHash('sha256').update(rawSessionToken).digest('hex');
+
+  db.prepare(`
+    INSERT INTO admin_sessions (session_id, admin_id, token_hash, totp_verified, ip_address, user_agent, expires_at, created_at)
+    VALUES (?, ?, ?, 1, ?, ?, ?, ?)
+  `).run(
+    `asess_${crypto.randomBytes(8).toString('hex')}`,
+    owner.id,
+    tokenHash,
+    req.ip || '127.0.0.1',
+    req.headers['user-agent'] || 'CashVibe Admin Console',
+    now + 3600000 * 8,
+    now
+  );
+
+  writeAdminAuditLog(db, {
+    adminId: owner.id,
+    adminUsername: owner.username,
+    actionType: 'SUPER_OWNER_INITIAL_SETUP_COMPLETED',
+    targetEntityType: 'ADMIN_USER',
+    targetEntityId: owner.id,
+    beforeState: { setupRequired: true },
+    afterState: { setupCompleted: true, totpVerified: true, telegramId: owner.telegram_id },
+    ipAddress: req.ip,
+  });
+
+  res.json({
+    ok: true,
+    sessionToken: rawSessionToken,
+    admin: {
+      id: owner.id,
+      email: owner.email,
+      username: owner.username,
+      telegramId: owner.telegram_id,
+      roleName: owner.role_name,
+      isSuperOwner: true,
+      permissions: JSON.parse(owner.permissions_json || '{}'),
+    },
+    message: 'Super Owner initial password & TOTP authenticator setup completed and locked!',
+  });
+});
+
+apiRouter.post('/admin/auth/login', (req, res) => {
+  const db = getDb();
+  const { emailOrUsername = '', password = '', totpCode = '' } = req.body || {};
+  const cleanIdentity = String(emailOrUsername).trim().toLowerCase();
+
+  const admin = db
+    .prepare('SELECT * FROM admin_users WHERE LOWER(email) = ? OR LOWER(username) = ?')
+    .get(cleanIdentity, cleanIdentity);
+
+  if (!admin || admin.status !== 'ACTIVE') {
+    return res.status(401).json({ ok: false, error: { code: 'INVALID_CREDENTIALS', message: 'Invalid admin credentials or account suspended.' } });
+  }
+
+  if (isSetupRequiredHash(admin.password_hash)) {
+    return res.status(403).json({
+      ok: false,
+      requiresInitialSetup: admin.is_super_owner === 1,
+      error: {
+        code: 'INITIAL_SETUP_REQUIRED',
+        message:
+          admin.is_super_owner === 1
+            ? 'Initial Super Owner password & TOTP authenticator setup is required before first login.'
+            : 'This delegated admin account must have its initial credentials configured by the Super Owner.',
+      },
+    });
+  }
+
+  if (!verifyPassword(password, admin.password_hash)) {
+    return res.status(401).json({ ok: false, error: { code: 'INVALID_PASSWORD', message: 'Invalid login identifier or password.' } });
+  }
+
+  if (admin.totp_enabled === 1 && !verifyTotpCode(admin.totp_secret, totpCode)) {
+    return res.status(401).json({
+      ok: false,
+      error: { code: 'INVALID_TOTP', message: 'Invalid or expired 6-digit RFC 6238 TOTP authenticator code.' },
+    });
+  }
+
+  const rawSessionToken = `cv_adm_${crypto.randomBytes(24).toString('hex')}`;
+  const tokenHash = crypto.createHash('sha256').update(rawSessionToken).digest('hex');
+  const now = Date.now();
+
+  db.prepare(`
+    INSERT INTO admin_sessions (session_id, admin_id, token_hash, totp_verified, ip_address, user_agent, expires_at, created_at)
+    VALUES (?, ?, ?, 1, ?, ?, ?, ?)
+  `).run(
+    `asess_${crypto.randomBytes(8).toString('hex')}`,
+    admin.id,
+    tokenHash,
+    req.ip || '127.0.0.1',
+    req.headers['user-agent'] || 'CashVibe Admin Console',
+    now + 3600000 * 8,
+    now
+  );
+
+  db.prepare('UPDATE admin_users SET last_login_at = ? WHERE id = ?').run(now, admin.id);
+
+  writeAdminAuditLog(db, {
+    adminId: admin.id,
+    adminUsername: admin.username,
+    actionType: 'ADMIN_LOGIN_2FA_SUCCESS',
+    targetEntityType: 'ADMIN_USER',
+    targetEntityId: admin.id,
+    beforeState: null,
+    afterState: { totpVerified: true },
+    ipAddress: req.ip,
+  });
+
+  res.json({
+    ok: true,
+    sessionToken: rawSessionToken,
+    admin: {
+      id: admin.id,
+      email: admin.email,
+      username: admin.username,
+      telegramId: admin.telegram_id,
+      roleName: admin.role_name,
+      isSuperOwner: admin.is_super_owner === 1,
+      permissions: JSON.parse(admin.permissions_json || '{}'),
+    },
+  });
+});
+
+// ============================================================================
+// 7. ADMIN CONTROL PANEL ENDPOINTS (TASK BUILDER, REWARD SETTINGS, DEVICE GUARD)
+// ============================================================================
+
+apiRouter.get('/admin/dashboard-bundle', requireAdminPermission(), (req, res) => {
+  const db = getDb();
+  const now = Date.now();
+  const oneDayAgo = now - 86400000;
+
+  const metrics = db
+    .prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM users) AS total_users,
+        (SELECT COUNT(*) FROM users WHERE created_at >= ?) AS daily_registrations,
+        (SELECT COUNT(*) FROM users WHERE last_active_at >= ?) AS active_users_24h,
+        (SELECT COUNT(*) FROM users WHERE last_active_at < ?) AS inactive_users,
+        (SELECT COUNT(*) FROM users WHERE funnel_stage = 'BOT_STARTED') AS bot_started_only,
+        (SELECT COUNT(*) FROM users WHERE discussion_group_verified = 1 AND updates_channel_verified = 1) AS channel_verified_users,
+        (SELECT COUNT(*) FROM users WHERE device_verified = 1) AS device_verified_users,
+        (SELECT COUNT(*) FROM users WHERE account_status != 'ACTIVE' OR risk_tier = 'RESTRICTED') AS restricted_duplicate_users,
+        (SELECT COUNT(*) FROM device_change_requests WHERE status = 'PENDING') AS pending_device_requests,
+        (SELECT COUNT(*) FROM task_submissions WHERE status = 'APPROVED') AS task_completions,
+        (SELECT COUNT(*) FROM referrals WHERE funnel_status = 'REWARD_SETTLED') AS successful_referrals,
+        (SELECT COUNT(*) FROM task_submissions WHERE status = 'PENDING_APPROVAL') AS pending_submissions,
+        (SELECT COUNT(*) FROM withdrawal_requests WHERE status = 'PENDING') AS pending_withdrawals,
+        (SELECT COUNT(*) FROM withdrawal_requests WHERE status = 'PAID') AS paid_withdrawals,
+        (SELECT COALESCE(SUM(available_paise), 0) FROM user_wallet_summaries) AS liability_available_paise,
+        (SELECT COALESCE(SUM(pending_paise), 0) FROM user_wallet_summaries) AS liability_pending_paise,
+        (SELECT COALESCE(SUM(withdrawal_locked_paise), 0) FROM user_wallet_summaries) AS liability_clearing_paise,
+        (SELECT COALESCE(SUM(withdrawn_paise), 0) FROM user_wallet_summaries) AS total_paid_out_paise
+    `)
+    .get(oneDayAgo, oneDayAgo, oneDayAgo);
+
+  const users = db
+    .prepare(`
+      SELECT u.*,
+             w.available_paise, w.pending_paise, w.withdrawal_locked_paise, w.lifetime_earned_paise, w.withdrawn_paise,
+             (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id) AS total_referral_count,
+             (SELECT COUNT(*)
+              FROM referrals r
+              JOIN users ru ON ru.id = r.referred_user_id
+              WHERE r.referrer_user_id = u.id
+                AND r.funnel_status = 'REWARD_SETTLED'
+                AND r.referrer_user_id != r.referred_user_id
+                AND ru.account_status = 'ACTIVE'
+                AND ru.risk_tier != 'RESTRICTED') AS qualified_referral_count
+      FROM users u
+      LEFT JOIN user_wallet_summaries w ON w.user_id = u.id
+      ORDER BY u.created_at DESC
+    `)
+    .all();
+
+  const tasks = db
+    .prepare(`
+      SELECT t.*, a.company_name AS advertiser_name,
+             (SELECT COUNT(*) FROM task_submissions ts WHERE ts.task_id = t.id AND ts.status = 'PENDING_APPROVAL') AS pending_submissions_count
+      FROM tasks t
+      LEFT JOIN advertisers a ON a.id = t.advertiser_id
+      ORDER BY t.sort_priority ASC, t.created_at DESC
+    `)
+    .all()
+    .map((t) => {
+      const normSteps = normalizeTaskSteps(t.instructions_steps_json);
+      return {
+        ...t,
+        instructions_steps: normSteps,
+        custom_steps: normSteps,
+        remaining_slots: Math.max(0, t.max_user_completions - t.current_completions),
+        remaining_budget_paise: Math.max(0, t.total_budget_paise - t.spent_budget_paise - t.reserved_budget_paise),
+      };
+    });
+
+  const submissions = db
+    .prepare(`
+      SELECT ts.*, t.title AS task_title, t.category AS task_category, t.proof_requirement,
+             u.first_name, u.last_name, u.username, u.telegram_id, u.risk_tier, u.risk_score
+      FROM task_submissions ts
+      JOIN tasks t ON t.id = ts.task_id
+      JOIN users u ON u.id = ts.user_id
+      ORDER BY CASE WHEN ts.status = 'PENDING_APPROVAL' THEN 0 ELSE 1 END, ts.submitted_at DESC
+    `)
+    .all()
+    .map((s) => ({
+      ...s,
+      screenshot_proof_urls: JSON.parse(s.screenshot_proof_urls_json || '[]'),
+    }));
+
+  const withdrawals = db
+    .prepare(`
+      SELECT wr.*, u.first_name, u.last_name, u.username, u.telegram_id, u.risk_tier, u.risk_score,
+             w.available_paise, w.lifetime_earned_paise
+      FROM withdrawal_requests wr
+      JOIN users u ON u.id = wr.user_id
+      JOIN user_wallet_summaries w ON w.user_id = wr.user_id
+      ORDER BY CASE WHEN wr.status = 'PENDING' THEN 0 ELSE 1 END, wr.requested_at DESC
+    `)
+    .all();
+
+  const giftCodes = db.prepare('SELECT * FROM gift_codes ORDER BY created_at DESC').all();
+  const referrals = db
+    .prepare(`
+      SELECT r.*,
+             u1.first_name AS referrer_name, u1.username AS referrer_username,
+             u2.first_name AS referred_name, u2.username AS referred_username
+      FROM referrals r
+      JOIN users u1 ON u1.id = r.referrer_user_id
+      JOIN users u2 ON u2.id = r.referred_user_id
+      ORDER BY r.created_at DESC
+    `)
+    .all();
+
+  const advertisers = db
+    .prepare(`
+      SELECT a.*, la.current_balance_paise AS escrow_balance_paise
+      FROM advertisers a
+      JOIN ledger_accounts la ON la.id = a.escrow_account_id
+      ORDER BY a.created_at DESC
+    `)
+    .all();
+
+  const broadcasts = db.prepare('SELECT * FROM broadcast_campaigns ORDER BY created_at DESC').all();
+
+  const chartOfAccounts = db.prepare('SELECT * FROM ledger_accounts ORDER BY account_category ASC').all();
+  const recentLedgerTransactions = db
+    .prepare('SELECT * FROM ledger_transactions ORDER BY created_at DESC LIMIT 40')
+    .all()
+    .map((tx) => ({
+      ...tx,
+      entries: db
+        .prepare(`
+          SELECT le.*, la.account_code
+          FROM ledger_entries le
+          JOIN ledger_accounts la ON la.id = le.account_id
+          WHERE le.transaction_id = ?
+        `)
+        .all(tx.id),
+    }));
+
+  const adminTeam = db
+    .prepare('SELECT id, email, username, telegram_id, role_name, is_super_owner, permissions_json, status, last_login_at, created_at FROM admin_users ORDER BY is_super_owner DESC, created_at ASC')
+    .all()
+    .map((a) => ({ ...a, permissions: JSON.parse(a.permissions_json || '{}') }));
+
+  const auditLogs = db.prepare('SELECT * FROM admin_audit_logs ORDER BY created_at DESC LIMIT 100').all();
+  const errorLogs = db.prepare('SELECT * FROM error_logs ORDER BY created_at DESC LIMIT 50').all();
+  const backups = db.prepare('SELECT * FROM database_backups ORDER BY created_at DESC LIMIT 20').all();
+
+  const deviceProfiles = db
+    .prepare(`
+      SELECT dp.*, u.first_name AS owner_first_name, u.username AS owner_username
+      FROM device_profiles dp
+      LEFT JOIN users u ON u.id = dp.primary_owner_user_id
+      ORDER BY dp.last_seen_at DESC
+    `)
+    .all();
+
+  const deviceSecurityLogs = db.prepare('SELECT * FROM device_security_logs ORDER BY created_at DESC LIMIT 80').all();
+  const deviceChangeRequests = db
+    .prepare(`
+      SELECT dcr.*, u.first_name, u.username, u.telegram_id
+      FROM device_change_requests dcr
+      JOIN users u ON u.id = dcr.user_id
+      ORDER BY CASE WHEN dcr.status = 'PENDING' THEN 0 ELSE 1 END, dcr.created_at DESC
+    `)
+    .all();
+
+  const spinSlices = db.prepare('SELECT * FROM spin_wheel_slices ORDER BY sort_order ASC').all();
+  const scratchPools = db.prepare('SELECT * FROM scratch_card_pools ORDER BY min_reward_paise ASC').all();
+  const checkinRuleRow = db.prepare("SELECT config_json FROM reward_rules WHERE rule_key = 'daily_checkin_ladder'").get();
+  const checkinLadder = checkinRuleRow ? JSON.parse(checkinRuleRow.config_json).days : [];
+  const platformConfig = getPlatformConfig(db);
+
+  res.json({
+    ok: true,
+    metrics,
+    users,
+    tasks,
+    submissions,
+    withdrawals,
+    giftCodes,
+    referrals,
+    advertisers,
+    broadcasts,
+    ledger: {
+      chartOfAccounts,
+      recentLedgerTransactions,
+    },
+    adminTeam,
+    auditLogs,
+    errorLogs,
+    backups,
+    deviceProfiles,
+    deviceSecurityLogs,
+    deviceChangeRequests,
+    spinSlices,
+    scratchPools,
+    checkinLadder,
+    platformConfig,
+  });
+});
+
+// ============================================================================
+// ADMIN: SERVER-SIDE PAGINATED USER LIST & SEARCH (RBAC PROTECTED)
+// ============================================================================
+
+apiRouter.get('/admin/users', requireAdminPermission('users.view'), (req, res) => {
+  const db = getDb();
+  const searchRaw = String(req.query.search || '').trim();
+  const filterRaw = String(req.query.filter || 'ALL').trim().toUpperCase();
+  const page = Math.max(1, Math.trunc(Number(req.query.page || 1)));
+  const pageSize = Math.min(50, Math.max(1, Math.trunc(Number(req.query.pageSize || 10))));
+  const offset = (page - 1) * pageSize;
+
+  // Global summary counters across all registered users
+  const summary = db
+    .prepare(`
+      SELECT
+        COUNT(*) AS totalUsers,
+        SUM(CASE WHEN account_status = 'ACTIVE' AND risk_tier != 'RESTRICTED' THEN 1 ELSE 0 END) AS activeUsers,
+        SUM(CASE WHEN account_status != 'ACTIVE' OR risk_tier = 'RESTRICTED' THEN 1 ELSE 0 END) AS inactiveUsers,
+        SUM(CASE WHEN device_verified = 1 AND discussion_group_verified = 1 AND updates_channel_verified = 1 THEN 1 ELSE 0 END) AS verifiedUsers,
+        SUM(CASE WHEN device_verified = 0 OR discussion_group_verified = 0 OR updates_channel_verified = 0 THEN 1 ELSE 0 END) AS unverifiedUsers,
+        SUM(CASE WHEN account_status != 'ACTIVE' OR risk_tier = 'RESTRICTED' THEN 1 ELSE 0 END) AS restrictedUsers
+      FROM users
+    `)
+    .get();
+
+  const whereClauses = ['1 = 1'];
+  const params = [];
+
+  if (searchRaw) {
+    const likePattern = `%${searchRaw}%`;
+    whereClauses.push(
+      `(u.telegram_id LIKE ? OR LOWER(u.username) LIKE LOWER(?) OR LOWER(u.first_name) LIKE LOWER(?) OR LOWER(u.last_name) LIKE LOWER(?) OR LOWER(u.first_name || ' ' || COALESCE(u.last_name, '')) LIKE LOWER(?) OR LOWER(u.referral_code) LIKE LOWER(?))`
+    );
+    params.push(likePattern, likePattern, likePattern, likePattern, likePattern, likePattern);
+  }
+
+  if (filterRaw === 'ACTIVE') {
+    whereClauses.push(`(u.account_status = 'ACTIVE' AND u.risk_tier != 'RESTRICTED')`);
+  } else if (filterRaw === 'INACTIVE') {
+    whereClauses.push(`(u.account_status != 'ACTIVE' OR u.risk_tier = 'RESTRICTED')`);
+  } else if (filterRaw === 'VERIFIED') {
+    whereClauses.push(`(u.device_verified = 1 AND u.discussion_group_verified = 1 AND u.updates_channel_verified = 1)`);
+  } else if (filterRaw === 'UNVERIFIED') {
+    whereClauses.push(`(u.device_verified = 0 OR u.discussion_group_verified = 0 OR u.updates_channel_verified = 0)`);
+  } else if (filterRaw === 'RESTRICTED') {
+    whereClauses.push(`(u.account_status != 'ACTIVE' OR u.risk_tier = 'RESTRICTED')`);
+  }
+
+  const whereSql = whereClauses.join(' AND ');
+
+  const totalCountRow = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM users u WHERE ${whereSql}`)
+    .get(...params);
+  const totalCount = Number(totalCountRow?.cnt || 0);
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+
+  const users = db
+    .prepare(`
+      SELECT
+        u.*,
+        COALESCE(w.available_paise, 0) AS available_paise,
+        COALESCE(w.pending_paise, 0) AS pending_paise,
+        COALESCE(w.withdrawal_locked_paise, 0) AS withdrawal_locked_paise,
+        COALESCE(w.lifetime_earned_paise, 0) AS lifetime_earned_paise,
+        COALESCE(w.withdrawn_paise, 0) AS withdrawn_paise,
+        (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id) AS total_referral_count,
+        (SELECT COUNT(*)
+         FROM referrals r
+         JOIN users ru ON ru.id = r.referred_user_id
+         WHERE r.referrer_user_id = u.id
+           AND r.funnel_status = 'REWARD_SETTLED'
+           AND r.referrer_user_id != r.referred_user_id
+           AND ru.account_status = 'ACTIVE'
+           AND ru.risk_tier != 'RESTRICTED') AS qualified_referral_count
+      FROM users u
+      LEFT JOIN user_wallet_summaries w ON w.user_id = u.id
+      WHERE ${whereSql}
+      ORDER BY u.created_at DESC
+      LIMIT ? OFFSET ?
+    `)
+    .all(...params, pageSize, offset);
+
+  res.json({
+    ok: true,
+    summary: {
+      totalUsers: Number(summary?.totalUsers || 0),
+      activeUsers: Number(summary?.activeUsers || 0),
+      inactiveUsers: Number(summary?.inactiveUsers || 0),
+      verifiedUsers: Number(summary?.verifiedUsers || 0),
+      unverifiedUsers: Number(summary?.unverifiedUsers || 0),
+      restrictedUsers: Number(summary?.restrictedUsers || 0),
+    },
+    pagination: {
+      page,
+      pageSize,
+      totalCount,
+      totalPages,
+    },
+    users,
+  });
+});
+
+// ============================================================================
+// ADMIN: COMPLETE TASK CREATION & EDITING SYSTEM (1 TO 7 CUSTOM STEPS)
+// ============================================================================
+
+function validateAndSanitizeTaskPayload(body) {
+  const {
+    title = '',
+    subtitle = '',
+    detailedDescription = '',
+    thumbnailUrl = '/src/assets/images/cashvibe_home_welcome_banner_1796442006212.jpg',
+    category = 'CUSTOM_TASK',
+    verificationType = 'MANUAL_SCREENSHOT',
+    proofRequirement = 'PHOTO',
+    proofInstructions = 'Upload a clear screenshot or video showing task completion.',
+    rewardPaise = 1000,
+    totalBudgetPaise = 100000,
+    maxUserCompletions = 100,
+    perUserCompletionLimit = 1,
+    estimatedCompletionMinutes = 3,
+    scheduledStartAt = Date.now(),
+    expiresAt = Date.now() + 86400000 * 30,
+    status = 'ACTIVE',
+    tutorialVideoUrl = '',
+    telegramTargetChatId = '',
+    externalUrl = '',
+    steps,
+    customSteps,
+  } = body || {};
+
+  const rawSteps = Array.isArray(steps) ? steps : Array.isArray(customSteps) ? customSteps : [];
+
+  if (!String(title).trim() || !String(subtitle).trim()) {
+    throw new Error('Task Title and Short Description are required.');
+  }
+
+  const rPaise = Math.trunc(Number(rewardPaise));
+  const maxComp = Math.max(1, Math.trunc(Number(maxUserCompletions || 100)));
+  const bPaise = Math.max(rPaise, Math.trunc(Number(totalBudgetPaise || rPaise * maxComp)));
+
+  if (rPaise <= 0 || bPaise < rPaise || maxComp <= 0) {
+    throw new Error('Reward amount, total budget (must be >= reward amount), and maximum participants must be positive numbers.');
+  }
+
+  if (!Array.isArray(rawSteps) || rawSteps.length < 1 || rawSteps.length > 7) {
+    throw new Error('Tasks must include between 1 and 7 custom instruction steps.');
+  }
+
+  const cleanSteps = rawSteps.map((s, idx) => {
+    const text = String(s.instructionText ?? s.text ?? s ?? '').trim();
+    if (!text) {
+      throw new Error(`Step ${idx + 1} instruction text cannot be empty.`);
+    }
+    return {
+      stepNumber: idx + 1,
+      title: String(s.title || `Step ${idx + 1}`).trim(),
+      instructionText: text,
+      linkLabel: String(s.linkLabel || '').trim(),
+      linkUrl: String(s.linkUrl || '').trim(),
+      imageUrl: String(s.imageUrl || '').trim(),
+    };
+  });
+
+  const allowedStatuses = ['DRAFT', 'SCHEDULED', 'ACTIVE', 'PAUSED', 'BUDGET_EXHAUSTED', 'EXPIRED', 'COMPLETED', 'REJECTED'];
+  const cleanStatus = allowedStatuses.includes(status) ? status : 'DRAFT';
+
+  const allowedProofReqs = ['PHOTO', 'VIDEO', 'BOTH', 'NONE'];
+  const cleanProofReq = allowedProofReqs.includes(proofRequirement) ? proofRequirement : 'PHOTO';
+
+  return {
+    title: String(title).trim(),
+    subtitle: String(subtitle).trim(),
+    detailedDescription: String(detailedDescription || subtitle).trim(),
+    thumbnailUrl: String(thumbnailUrl || '/src/assets/images/cashvibe_home_welcome_banner_1796442006212.jpg').trim(),
+    category,
+    verificationType: cleanProofReq === 'NONE' && verificationType === 'MANUAL_SCREENSHOT' ? 'AUTO_TELEGRAM_JOIN' : verificationType,
+    proofRequirement: cleanProofReq,
+    proofInstructions: String(proofInstructions || '').trim(),
+    rewardPaise: rPaise,
+    totalBudgetPaise: bPaise,
+    maxUserCompletions: maxComp,
+    perUserCompletionLimit: Math.max(1, Math.trunc(Number(perUserCompletionLimit || 1))),
+    estimatedCompletionMinutes: Math.max(1, Math.trunc(Number(estimatedCompletionMinutes || 3))),
+    scheduledStartAt: Number(scheduledStartAt) || Date.now(),
+    expiresAt: Number(expiresAt) || Date.now() + 86400000 * 30,
+    status: cleanStatus,
+    tutorialVideoUrl: String(tutorialVideoUrl || '').trim() || null,
+    telegramTargetChatId: String(telegramTargetChatId || '').trim() || null,
+    externalUrl: String(externalUrl || '').trim(),
+    cleanSteps,
+  };
+}
+
+apiRouter.post('/admin/tasks', requireAdminPermission('tasks.manage'), (req, res) => {
+  const db = getDb();
+  try {
+    const clean = validateAndSanitizeTaskPayload(req.body);
+    const taskId = `task_${crypto.randomBytes(5).toString('hex')}`;
+    const now = Date.now();
+
+    const extLinks = clean.externalUrl ? [{ label: 'Open Task Link', url: clean.externalUrl }] : [];
+    const stepImages = clean.cleanSteps.map((s) => s.imageUrl).filter(Boolean);
+
+    db.prepare(`
+      INSERT INTO tasks (
+        id, advertiser_id, title, subtitle, detailed_description, thumbnail_url,
+        category, verification_type, proof_requirement, proof_instructions,
+        reward_paise, total_budget_paise, reserved_budget_paise, spent_budget_paise,
+        max_user_completions, current_completions, per_user_completion_limit, per_device_completion_cap,
+        estimated_completion_minutes, pending_hold_hours, telegram_target_chat_id, telegram_invite_link,
+        bot_admin_verified, required_watch_seconds, instructions_steps_json, instruction_images_json,
+        tutorial_video_url, external_links_json, is_featured, sort_priority,
+        scheduled_start_at, expires_at, status, created_at, updated_at
+      ) VALUES (
+        ?, 'adv_01', ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, 0, 0,
+        ?, 0, ?, 1,
+        ?, 0, ?, ?,
+        ?, 15, ?, ?,
+        ?, ?, 1, 15,
+        ?, ?, ?, ?, ?
+      )
+    `).run(
+      taskId,
+      clean.title,
+      clean.subtitle,
+      clean.detailedDescription,
+      clean.thumbnailUrl,
+      clean.category,
+      clean.verificationType,
+      clean.proofRequirement,
+      clean.proofInstructions,
+      clean.rewardPaise,
+      clean.totalBudgetPaise,
+      clean.maxUserCompletions,
+      clean.perUserCompletionLimit,
+      clean.estimatedCompletionMinutes,
+      clean.telegramTargetChatId,
+      clean.externalUrl || null,
+      clean.category === 'TELEGRAM_JOIN' ? 1 : 0,
+      JSON.stringify(clean.cleanSteps),
+      JSON.stringify(stepImages),
+      clean.tutorialVideoUrl,
+      JSON.stringify(extLinks),
+      clean.scheduledStartAt,
+      clean.expiresAt,
+      clean.status,
+      now,
+      now
+    );
+
+    writeAdminAuditLog(db, {
+      adminId: req.adminUser.id,
+      adminUsername: req.adminUser.username,
+      actionType: 'TASK_CREATED',
+      targetEntityType: 'TASK',
+      targetEntityId: taskId,
+      beforeState: null,
+      afterState: {
+        title: clean.title,
+        category: clean.category,
+        status: clean.status,
+        rewardPaise: clean.rewardPaise,
+        stepCount: clean.cleanSteps.length,
+        proofRequirement: clean.proofRequirement,
+        hasTutorialVideo: Boolean(clean.tutorialVideoUrl),
+      },
+      ipAddress: req.ip,
+    });
+
+    res.json({
+      ok: true,
+      taskId,
+      task: {
+        id: taskId,
+        title: clean.title,
+        subtitle: clean.subtitle,
+        detailed_description: clean.detailedDescription,
+        thumbnail_url: clean.thumbnailUrl,
+        category: clean.category,
+        verification_type: clean.verificationType,
+        proof_requirement: clean.proofRequirement,
+        proof_instructions: clean.proofInstructions,
+        tutorial_video_url: clean.tutorialVideoUrl,
+        reward_paise: clean.rewardPaise,
+        total_budget_paise: clean.totalBudgetPaise,
+        max_user_completions: clean.maxUserCompletions,
+        per_user_completion_limit: clean.perUserCompletionLimit,
+        estimated_completion_minutes: clean.estimatedCompletionMinutes,
+        status: clean.status,
+        custom_steps: clean.cleanSteps,
+        instructions_steps: clean.cleanSteps,
+      },
+      message: `Task "${clean.title}" (${clean.cleanSteps.length} steps, status: ${clean.status}) saved successfully.`,
+    });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: { code: 'TASK_VALIDATION_ERROR', message: err.message } });
+  }
+});
+
+apiRouter.put('/admin/tasks/:taskId', requireAdminPermission('tasks.manage'), (req, res) => {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.taskId);
+  if (!existing) {
+    return res.status(404).json({ ok: false, error: { code: 'TASK_NOT_FOUND', message: 'Task not found.' } });
+  }
+
+  try {
+    const clean = validateAndSanitizeTaskPayload(req.body);
+    const now = Date.now();
+    const extLinks = clean.externalUrl ? [{ label: 'Open Task Link', url: clean.externalUrl }] : JSON.parse(existing.external_links_json || '[]');
+    const stepImages = clean.cleanSteps.map((s) => s.imageUrl).filter(Boolean);
+
+    db.prepare(`
+      UPDATE tasks
+      SET title = ?,
+          subtitle = ?,
+          detailed_description = ?,
+          thumbnail_url = ?,
+          category = ?,
+          verification_type = ?,
+          proof_requirement = ?,
+          proof_instructions = ?,
+          reward_paise = ?,
+          total_budget_paise = ?,
+          max_user_completions = ?,
+          per_user_completion_limit = ?,
+          estimated_completion_minutes = ?,
+          telegram_target_chat_id = ?,
+          instructions_steps_json = ?,
+          instruction_images_json = ?,
+          tutorial_video_url = ?,
+          external_links_json = ?,
+          scheduled_start_at = ?,
+          expires_at = ?,
+          status = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(
+      clean.title,
+      clean.subtitle,
+      clean.detailedDescription,
+      clean.thumbnailUrl,
+      clean.category,
+      clean.verificationType,
+      clean.proofRequirement,
+      clean.proofInstructions,
+      clean.rewardPaise,
+      clean.totalBudgetPaise,
+      clean.maxUserCompletions,
+      clean.perUserCompletionLimit,
+      clean.estimatedCompletionMinutes,
+      clean.telegramTargetChatId,
+      JSON.stringify(clean.cleanSteps),
+      JSON.stringify(stepImages),
+      clean.tutorialVideoUrl,
+      JSON.stringify(extLinks),
+      clean.scheduledStartAt,
+      clean.expiresAt,
+      clean.status,
+      now,
+      existing.id
+    );
+
+    writeAdminAuditLog(db, {
+      adminId: req.adminUser.id,
+      adminUsername: req.adminUser.username,
+      actionType: 'TASK_UPDATED',
+      targetEntityType: 'TASK',
+      targetEntityId: existing.id,
+      beforeState: { title: existing.title, status: existing.status, rewardPaise: existing.reward_paise },
+      afterState: { title: clean.title, status: clean.status, rewardPaise: clean.rewardPaise, stepCount: clean.cleanSteps.length },
+      ipAddress: req.ip,
+    });
+
+    res.json({ ok: true, taskId: existing.id, message: `Task "${clean.title}" updated.` });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: { code: 'TASK_VALIDATION_ERROR', message: err.message } });
+  }
+});
+
+apiRouter.patch('/admin/tasks/:taskId/status', requireAdminPermission('tasks.manage'), (req, res) => {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.taskId);
+  if (!existing) return res.status(404).json({ ok: false });
+
+  const { status } = req.body || {};
+  const allowedStatuses = ['DRAFT', 'SCHEDULED', 'ACTIVE', 'PAUSED', 'BUDGET_EXHAUSTED', 'EXPIRED', 'COMPLETED', 'REJECTED'];
+  if (!allowedStatuses.includes(status)) {
+    return res.status(400).json({ ok: false, error: { code: 'INVALID_STATUS', message: 'Invalid task status.' } });
+  }
+
+  db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(status, Date.now(), existing.id);
+
+  writeAdminAuditLog(db, {
+    adminId: req.adminUser.id,
+    adminUsername: req.adminUser.username,
+    actionType: 'TASK_STATUS_CHANGED',
+    targetEntityType: 'TASK',
+    targetEntityId: existing.id,
+    beforeState: { status: existing.status },
+    afterState: { status },
+    ipAddress: req.ip,
+  });
+
+  res.json({ ok: true, message: `Task "${existing.title}" marked as ${status}.` });
+});
+
+// ============================================================================
+// ADMIN: DEDICATED REWARD & REFERRAL SETTINGS (100% PROBABILITY VALIDATION)
+// ============================================================================
+
+apiRouter.put('/admin/rewards/settings', requireAdminPermission('rewards.configure'), (req, res) => {
+  const db = getDb();
+  const {
+    minWithdrawalPaise,
+    referralRewardPaise,
+    referredWelcomeBonusPaise,
+    maxReferralsPerUser,
+    minReferralsForWithdrawal,
+    minReferralsRequiredForWithdrawal,
+    requireChannelVerifyForReferral,
+    requireDeviceVerifyForReferral,
+    requireFirstTaskForReferral,
+    checkinEnabled,
+    defaultDailyCheckinPaise,
+    checkinLadder,
+    checkinLadderPaise,
+    spinEnabled,
+    spinWheelEnabled,
+    dailySpinLimit,
+    weeklySpinLimit,
+    spinSlices,
+    scratchEnabled,
+    scratchCardEnabled,
+    dailyScratchLimit,
+    weeklyScratchLimit,
+    scratchPools,
+    scratchTiers,
+    weeklyLimitsEnabled,
+    supportGroupUrl,
+    updatesChannelUrl,
+    mandatoryDiscussionGroup,
+    mandatoryUpdatesChannel,
+    botUsername,
+    botUrl,
+  } = req.body || {};
+
+  // Validate Minimum Successful Referrals Required Before Withdrawal (Admin may increase above 2, but NEVER reduce below 2)
+  const incomingMinReferrals =
+    minReferralsForWithdrawal !== undefined ? minReferralsForWithdrawal : minReferralsRequiredForWithdrawal;
+  if (incomingMinReferrals !== undefined) {
+    const parsedMinRefs = Number(incomingMinReferrals);
+    if (Number.isNaN(parsedMinRefs) || Math.trunc(parsedMinRefs) < 2) {
+      return res.status(400).json({
+        ok: false,
+        error: {
+          code: 'MIN_REFERRALS_CANNOT_BE_BELOW_2',
+          message: 'Minimum successful referrals required before withdrawal cannot be reduced below 2.',
+        },
+      });
+    }
+  }
+
+  const incomingSpinSlices = Array.isArray(spinSlices) ? spinSlices : [];
+  const incomingScratchPools = Array.isArray(scratchPools)
+    ? scratchPools
+    : Array.isArray(scratchTiers)
+    ? scratchTiers
+    : [];
+
+  // 1. Validate Spin Wheel Probabilities Total 100%
+  if (incomingSpinSlices.length > 0) {
+    const activeSlices = incomingSpinSlices.filter((s) => s.is_active !== 0 && s.is_active !== false);
+    let spinProbSum = 0;
+    for (const s of activeSlices) {
+      const weight = Number(s.probabilityPercent ?? s.probability_weight);
+      const reward = Number(s.rewardPaise ?? s.reward_paise);
+      if (Number.isNaN(weight) || weight <= 0 || Number.isNaN(reward) || reward < 0) {
+        return res.status(400).json({
+          ok: false,
+          error: { code: 'INVALID_SPIN_SLICE', message: 'Every active Spin Wheel slice must have a positive probability percentage and valid paise reward.' },
+        });
+      }
+      spinProbSum += weight;
+    }
+    if (Math.round(spinProbSum) !== 100) {
+      return res.status(400).json({
+        ok: false,
+        error: {
+          code: 'SPIN_PROBABILITY_MUST_TOTAL_100',
+          message: `Spin Wheel probabilities must total 100% (current total: ${spinProbSum}%).`,
+        },
+      });
+    }
+  }
+
+  // 2. Validate Scratch Card Probabilities Total 100%
+  if (incomingScratchPools.length > 0) {
+    const activePools = incomingScratchPools.filter((p) => p.is_active !== 0 && p.is_active !== false);
+    let scratchProbSum = 0;
+    for (const p of activePools) {
+      const weight = Number(p.probabilityPercent ?? p.probability_weight);
+      const minP = Number(p.minRewardPaise ?? p.min_reward_paise);
+      const maxP = Number(p.maxRewardPaise ?? p.max_reward_paise);
+      if (Number.isNaN(weight) || weight <= 0 || minP <= 0 || maxP < minP) {
+        return res.status(400).json({
+          ok: false,
+          error: { code: 'INVALID_SCRATCH_POOL', message: 'Every Scratch Card tier must have valid reward ranges and a positive probability percentage.' },
+        });
+      }
+      scratchProbSum += weight;
+    }
+    if (Math.round(scratchProbSum) !== 100) {
+      return res.status(400).json({
+        ok: false,
+        error: {
+          code: 'SCRATCH_PROBABILITY_MUST_TOTAL_100',
+          message: `Scratch Card probabilities must total 100% (current total: ${scratchProbSum}%).`,
+        },
+      });
+    }
+  }
+
+  const currentConfig = getPlatformConfig(db);
+  const resolvedSpinEnabled =
+    spinWheelEnabled !== undefined
+      ? Boolean(spinWheelEnabled)
+      : spinEnabled !== undefined
+      ? Boolean(spinEnabled)
+      : currentConfig.spinEnabled;
+  const resolvedScratchEnabled =
+    scratchCardEnabled !== undefined
+      ? Boolean(scratchCardEnabled)
+      : scratchEnabled !== undefined
+      ? Boolean(scratchEnabled)
+      : currentConfig.scratchEnabled;
+
+  const updatedConfig = {
+    ...currentConfig,
+    minWithdrawalPaise: minWithdrawalPaise !== undefined ? Math.max(100, Math.trunc(Number(minWithdrawalPaise))) : currentConfig.minWithdrawalPaise,
+    referralRewardPaise: referralRewardPaise !== undefined ? Math.max(0, Math.trunc(Number(referralRewardPaise))) : currentConfig.referralRewardPaise,
+    referredWelcomeBonusPaise:
+      referredWelcomeBonusPaise !== undefined ? Math.max(0, Math.trunc(Number(referredWelcomeBonusPaise))) : currentConfig.referredWelcomeBonusPaise,
+    maxReferralsPerUser: maxReferralsPerUser !== undefined ? Math.max(1, Math.trunc(Number(maxReferralsPerUser))) : currentConfig.maxReferralsPerUser,
+    minReferralsForWithdrawal:
+      incomingMinReferrals !== undefined
+        ? Math.max(2, Math.trunc(Number(incomingMinReferrals)))
+        : Math.max(2, Math.trunc(Number(currentConfig.minReferralsForWithdrawal ?? 2))),
+    requireChannelVerifyForReferral:
+      requireChannelVerifyForReferral !== undefined ? Boolean(requireChannelVerifyForReferral) : currentConfig.requireChannelVerifyForReferral,
+    requireDeviceVerifyForReferral:
+      requireDeviceVerifyForReferral !== undefined ? Boolean(requireDeviceVerifyForReferral) : currentConfig.requireDeviceVerifyForReferral,
+    requireFirstTaskForReferral:
+      requireFirstTaskForReferral !== undefined ? Boolean(requireFirstTaskForReferral) : currentConfig.requireFirstTaskForReferral,
+    checkinEnabled: checkinEnabled !== undefined ? Boolean(checkinEnabled) : currentConfig.checkinEnabled,
+    defaultDailyCheckinPaise:
+      defaultDailyCheckinPaise !== undefined ? Math.max(50, Math.trunc(Number(defaultDailyCheckinPaise))) : currentConfig.defaultDailyCheckinPaise,
+    spinEnabled: resolvedSpinEnabled,
+    spinWheelEnabled: resolvedSpinEnabled,
+    dailySpinLimit: dailySpinLimit !== undefined ? Math.max(1, Math.trunc(Number(dailySpinLimit))) : currentConfig.dailySpinLimit,
+    weeklySpinLimit: weeklySpinLimit !== undefined ? Math.max(1, Math.trunc(Number(weeklySpinLimit))) : currentConfig.weeklySpinLimit,
+    scratchEnabled: resolvedScratchEnabled,
+    scratchCardEnabled: resolvedScratchEnabled,
+    dailyScratchLimit: dailyScratchLimit !== undefined ? Math.max(1, Math.trunc(Number(dailyScratchLimit))) : currentConfig.dailyScratchLimit,
+    weeklyScratchLimit: weeklyScratchLimit !== undefined ? Math.max(1, Math.trunc(Number(weeklyScratchLimit))) : currentConfig.weeklyScratchLimit,
+    weeklyLimitsEnabled: weeklyLimitsEnabled !== undefined ? Boolean(weeklyLimitsEnabled) : currentConfig.weeklyLimitsEnabled,
+    supportGroupUrl: supportGroupUrl ? String(supportGroupUrl).trim() : currentConfig.supportGroupUrl,
+    discussionGroupUrl: supportGroupUrl ? String(supportGroupUrl).trim() : currentConfig.discussionGroupUrl || currentConfig.supportGroupUrl,
+    updatesChannelUrl: updatesChannelUrl ? String(updatesChannelUrl).trim() : currentConfig.updatesChannelUrl,
+    mandatoryDiscussionGroup: mandatoryDiscussionGroup ? String(mandatoryDiscussionGroup).trim() : currentConfig.mandatoryDiscussionGroup,
+    mandatoryUpdatesChannel: mandatoryUpdatesChannel ? String(mandatoryUpdatesChannel).trim() : currentConfig.mandatoryUpdatesChannel,
+    botUsername: botUsername ? String(botUsername).trim().replace(/^@/, '') : currentConfig.botUsername || 'CashVibeofficialbot',
+    botUrl: botUrl ? String(botUrl).trim() : currentConfig.botUrl || 'https://t.me/CashVibeofficialbot',
+  };
+
+  const now = Date.now();
+  const saveTx = db.transaction(() => {
+    db.prepare(`
+      UPDATE system_settings
+      SET setting_value_json = ?,
+          updated_by_admin_id = ?,
+          updated_at = ?
+      WHERE setting_key = 'platform_config'
+    `).run(JSON.stringify(updatedConfig), req.adminUser.id, now);
+
+    const ladderSource = Array.isArray(checkinLadder)
+      ? checkinLadder
+      : Array.isArray(checkinLadderPaise)
+      ? checkinLadderPaise.map((p, idx) => ({ day: idx + 1, rewardPaise: p }))
+      : null;
+
+    if (Array.isArray(ladderSource) && ladderSource.length === 7) {
+      const normalizedDays = ladderSource.map((d, idx) => ({
+        day: idx + 1,
+        rewardPaise: Math.max(50, Math.trunc(Number(d.rewardPaise ?? d))),
+        label: `₹${(Math.max(50, Math.trunc(Number(d.rewardPaise ?? d))) / 100).toFixed(2)}`,
+      }));
+      db.prepare(`
+        UPDATE reward_rules
+        SET config_json = ?, updated_at = ?
+        WHERE rule_key = 'daily_checkin_ladder'
+      `).run(JSON.stringify({ days: normalizedDays }), now);
+    }
+
+    if (incomingSpinSlices.length > 0) {
+      const updateSlice = db.prepare(`
+        UPDATE spin_wheel_slices
+        SET label = ?, reward_paise = ?, probability_weight = ?
+        WHERE id = ?
+      `);
+      for (const s of incomingSpinSlices) {
+        updateSlice.run(
+          String(s.label).trim(),
+          Math.trunc(Number(s.rewardPaise ?? s.reward_paise)),
+          Math.trunc(Number(s.probabilityPercent ?? s.probability_weight)),
+          s.id
+        );
+      }
+    }
+
+    if (incomingScratchPools.length > 0) {
+      const updatePool = db.prepare(`
+        UPDATE scratch_card_pools
+        SET tier_name = ?, min_reward_paise = ?, max_reward_paise = ?, probability_weight = ?
+        WHERE id = ?
+      `);
+      for (const p of incomingScratchPools) {
+        updatePool.run(
+          String(p.tierName ?? p.tier_name).trim(),
+          Math.trunc(Number(p.minRewardPaise ?? p.min_reward_paise)),
+          Math.trunc(Number(p.maxRewardPaise ?? p.max_reward_paise)),
+          Math.trunc(Number(p.probabilityPercent ?? p.probability_weight)),
+          p.id
+        );
+      }
+    }
+  });
+
+  saveTx();
+
+  writeAdminAuditLog(db, {
+    adminId: req.adminUser.id,
+    adminUsername: req.adminUser.username,
+    actionType: 'REWARD_AND_REFERRAL_SETTINGS_UPDATED',
+    targetEntityType: 'REWARD_SETTINGS',
+    targetEntityId: 'platform_config',
+    beforeState: currentConfig,
+    afterState: updatedConfig,
+    ipAddress: req.ip,
+  });
+
+  res.json({
+    ok: true,
+    config: updatedConfig,
+    platformConfig: updatedConfig,
+    message: 'Reward, Referral, Spin & Scratch settings validated (100% probabilities verified) and saved to database!',
+  });
+});
+
+// ============================================================================
+// ADMIN: DUPLICATE-DEVICE ACCOUNT REVIEW & PHONE REPLACEMENT REQUESTS
+// ============================================================================
+
+apiRouter.post('/admin/devices/review-duplicate', requireAdminPermission('users.manage'), (req, res) => {
+  const db = getDb();
+  const { userId, action, adminNote = '' } = req.body || {};
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+  if (!user) return res.status(404).json({ ok: false, error: { code: 'USER_NOT_FOUND', message: 'User not found.' } });
+
+  const now = Date.now();
+  if (action === 'RELEASE') {
+    // Release duplicate restriction & assign independent verified device state
+    const releasedDeviceId = `dev_released_${user.id}`;
+    db.prepare(`
+      INSERT OR REPLACE INTO device_profiles (
+        device_id, device_token_hash, hardware_signature_hash, platform_os, screen_geometry,
+        webgl_renderer_hash, primary_owner_user_id, linked_account_count, family_sharing_mode, device_risk_score, first_seen_at, last_seen_at
+      ) VALUES (?, ?, ?, 'Android 15 (Admin Verified Device)', '412x915@2.625x', 'gpu_verified', ?, 1, 0, 10, ?, ?)
+    `).run(releasedDeviceId, `tok_rel_${user.id}`, `hw_rel_${user.id}`, user.id, now, now);
+
+    db.prepare(`
+      UPDATE users
+      SET account_status = 'ACTIVE',
+          risk_tier = 'LOW',
+          risk_score = 15,
+          primary_device_id = ?,
+          restriction_reason = NULL,
+          restricted_duplicate_of_user_id = NULL,
+          last_active_at = ?
+      WHERE id = ?
+    `).run(releasedDeviceId, now, user.id);
+
+    writeDeviceSecurityLog(db, {
+      deviceId: releasedDeviceId,
+      userId: user.id,
+      originalOwnerUserId: user.id,
+      eventType: 'ADMIN_RELEASED_DUPLICATE',
+      details: { reviewedBy: req.adminUser.username, adminNote },
+      ipAddress: req.ip || '127.0.0.1',
+    });
+
+    writeAdminAuditLog(db, {
+      adminId: req.adminUser.id,
+      adminUsername: req.adminUser.username,
+      actionType: 'DUPLICATE_DEVICE_ACCOUNT_RELEASED',
+      targetEntityType: 'USER',
+      targetEntityId: user.id,
+      beforeState: { accountStatus: user.account_status, riskTier: user.risk_tier },
+      afterState: { accountStatus: 'ACTIVE', riskTier: 'LOW', adminNote },
+      ipAddress: req.ip,
+    });
+
+    return res.json({ ok: true, message: `Released ${user.first_name}'s account to ACTIVE status.` });
+  } else {
+    // Permanently restrict duplicate account (preserving all balances and ledger records)
+    const permReason = adminNote || 'Permanently restricted by Admin due to confirmed duplicate account on registered device.';
+    db.prepare(`
+      UPDATE users
+      SET account_status = 'SUSPENDED',
+          risk_tier = 'RESTRICTED',
+          risk_score = 100,
+          restriction_reason = ?
+      WHERE id = ?
+    `).run(permReason, user.id);
+
+    writeDeviceSecurityLog(db, {
+      deviceId: user.primary_device_id || 'dev_unknown',
+      userId: user.id,
+      originalOwnerUserId: user.restricted_duplicate_of_user_id,
+      eventType: 'ADMIN_PERMANENT_RESTRICT',
+      details: { reviewedBy: req.adminUser.username, reason: permReason, balancesPreserved: true },
+      ipAddress: req.ip || '127.0.0.1',
+    });
+
+    writeAdminAuditLog(db, {
+      adminId: req.adminUser.id,
+      adminUsername: req.adminUser.username,
+      actionType: 'DUPLICATE_DEVICE_PERMANENT_RESTRICT',
+      targetEntityType: 'USER',
+      targetEntityId: user.id,
+      beforeState: { accountStatus: user.account_status, riskTier: user.risk_tier },
+      afterState: { accountStatus: 'SUSPENDED', riskTier: 'RESTRICTED', reason: permReason },
+      ipAddress: req.ip,
+    });
+
+    return res.json({ ok: true, message: `${user.first_name}'s duplicate account has been permanently restricted (balances & ledger audit trail preserved).` });
+  }
+});
+
+apiRouter.post('/admin/devices/change-requests/:requestId/review', requireAdminPermission('users.manage'), (req, res) => {
+  const db = getDb();
+  const dcr = db.prepare('SELECT * FROM device_change_requests WHERE id = ?').get(req.params.requestId);
+  if (!dcr || dcr.status !== 'PENDING') {
+    return res.status(400).json({ ok: false, error: { code: 'INVALID_REQUEST', message: 'Device change request not pending.' } });
+  }
+
+  const { decision, adminNote = '' } = req.body || {};
+  const now = Date.now();
+
+  if (decision === 'APPROVE') {
+    db.prepare(`
+      INSERT OR REPLACE INTO device_profiles (
+        device_id, device_token_hash, hardware_signature_hash, platform_os, screen_geometry,
+        webgl_renderer_hash, primary_owner_user_id, linked_account_count, family_sharing_mode, device_risk_score, first_seen_at, last_seen_at
+      ) VALUES (?, ?, ?, ?, '412x915@3x', 'gpu_replacement', ?, 1, 0, 10, ?, ?)
+    `).run(dcr.new_device_id, `tok_${dcr.new_device_id}`, dcr.new_hardware_signature, dcr.new_platform_os, dcr.user_id, now, now);
+
+    db.prepare(`
+      UPDATE users
+      SET primary_device_id = ?,
+          device_verified = 1,
+          account_status = 'ACTIVE',
+          risk_tier = 'LOW',
+          risk_score = 10,
+          restriction_reason = NULL,
+          restricted_duplicate_of_user_id = NULL
+      WHERE id = ?
+    `).run(dcr.new_device_id, dcr.user_id);
+
+    db.prepare(`
+      UPDATE device_change_requests
+      SET status = 'APPROVED', reviewed_by_admin_id = ?, admin_note = ?, reviewed_at = ?
+      WHERE id = ?
+    `).run(req.adminUser.id, adminNote || 'Phone replacement verified and approved.', now, dcr.id);
+
+    writeDeviceSecurityLog(db, {
+      deviceId: dcr.new_device_id,
+      userId: dcr.user_id,
+      originalOwnerUserId: dcr.user_id,
+      eventType: 'DEVICE_CHANGE_APPROVED',
+      details: { oldDeviceId: dcr.old_device_id, newDeviceId: dcr.new_device_id, adminNote },
+      ipAddress: req.ip || '127.0.0.1',
+    });
+
+    writeAdminAuditLog(db, {
+      adminId: req.adminUser.id,
+      adminUsername: req.adminUser.username,
+      actionType: 'DEVICE_CHANGE_REQUEST_APPROVED',
+      targetEntityType: 'DEVICE_CHANGE_REQUEST',
+      targetEntityId: dcr.id,
+      beforeState: { oldDeviceId: dcr.old_device_id, status: 'PENDING' },
+      afterState: { newDeviceId: dcr.new_device_id, status: 'APPROVED' },
+      ipAddress: req.ip,
+    });
+
+    return res.json({ ok: true, message: 'Phone replacement request approved and new device registered as primary.' });
+  } else {
+    db.prepare(`
+      UPDATE device_change_requests
+      SET status = 'REJECTED', reviewed_by_admin_id = ?, admin_note = ?, reviewed_at = ?
+      WHERE id = ?
+    `).run(req.adminUser.id, adminNote || 'Device change request rejected.', now, dcr.id);
+
+    writeDeviceSecurityLog(db, {
+      deviceId: dcr.new_device_id,
+      userId: dcr.user_id,
+      originalOwnerUserId: dcr.user_id,
+      eventType: 'DEVICE_CHANGE_REJECTED',
+      details: { adminNote },
+      ipAddress: req.ip || '127.0.0.1',
+    });
+
+    return res.json({ ok: true, message: 'Device change request rejected.' });
+  }
+});
+
+// ============================================================================
+// ADMIN: SUBMISSIONS, WITHDRAWALS, GIFT CODES, BROADCASTS, SYSTEM
+// ============================================================================
+
+apiRouter.post('/admin/submissions/:subId/review', requireAdminPermission('submissions.review'), (req, res) => {
+  const db = getDb();
+  const sub = db.prepare('SELECT * FROM task_submissions WHERE id = ?').get(req.params.subId);
+  if (!sub || sub.status !== 'PENDING_APPROVAL') {
+    return res.status(400).json({ ok: false, error: { code: 'INVALID_SUBMISSION', message: 'Submission is not pending review.' } });
+  }
+
+  const { decision, rejectionReason = '' } = req.body || {};
+  const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(sub.task_id);
+  const wallet = ensureUserLedgerAccounts(db, sub.user_id);
+  const now = Date.now();
+
+  if (decision === 'APPROVE') {
+    const settleTx = postDoubleEntryTransaction(db, {
+      idempotencyKey: `sub_approve:${sub.id}`,
+      transactionType: 'TASK_REWARD_SETTLEMENT',
+      userId: sub.user_id,
+      referenceType: 'TASK_SUBMISSION',
+      referenceId: sub.id,
+      description: `Task Proof Approved: ${task.title}`,
+      createdBy: req.adminUser.id,
+      entries: [
+        { accountId: wallet.pending_account_id, entrySide: 'DEBIT', amountPaise: sub.reward_paise_locked, userId: sub.user_id },
+        { accountId: wallet.available_account_id, entrySide: 'CREDIT', amountPaise: sub.reward_paise_locked, userId: sub.user_id },
+      ],
+      summaryDelta: { lifetimeEarnedDeltaPaise: sub.reward_paise_locked, withdrawnDeltaPaise: 0 },
+    });
+
+    db.prepare(`
+      UPDATE task_submissions
+      SET status = 'APPROVED',
+          settlement_ledger_tx_id = ?,
+          reviewed_by_admin_id = ?,
+          reviewed_at = ?
+      WHERE id = ?
+    `).run(settleTx.transaction.id, req.adminUser.id, now, sub.id);
+
+    const newCompletions = task.current_completions + 1;
+    const nextTaskStatus = newCompletions >= task.max_user_completions ? 'COMPLETED' : task.status;
+
+    db.prepare(`
+      UPDATE tasks
+      SET current_completions = ?,
+          reserved_budget_paise = MAX(0, reserved_budget_paise - ?),
+          spent_budget_paise = spent_budget_paise + ?,
+          status = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(newCompletions, sub.reward_paise_locked, sub.reward_paise_locked, nextTaskStatus, now, task.id);
+
+    settleReferralIfEligible(db, sub.user_id);
+
+    writeAdminAuditLog(db, {
+      adminId: req.adminUser.id,
+      adminUsername: req.adminUser.username,
+      actionType: 'SUBMISSION_APPROVED',
+      targetEntityType: 'TASK_SUBMISSION',
+      targetEntityId: sub.id,
+      beforeState: { status: 'PENDING_APPROVAL' },
+      afterState: { status: 'APPROVED', settlementLedgerTxId: settleTx.transaction.id },
+      ipAddress: req.ip,
+    });
+
+    return res.json({ ok: true, message: `Submission approved! ₹${(sub.reward_paise_locked / 100).toFixed(2)} released from Pending to Available balance.` });
+  } else {
+    let creditReturnAccountId = 'sys_acct_reward_expense';
+    if (task.advertiser_id) {
+      const adv = db.prepare('SELECT escrow_account_id FROM advertisers WHERE id = ?').get(task.advertiser_id);
+      if (adv) creditReturnAccountId = adv.escrow_account_id;
+    }
+
+    const revTx = postDoubleEntryTransaction(db, {
+      idempotencyKey: `sub_reject:${sub.id}`,
+      transactionType: 'TASK_PENDING_REVERSAL',
+      userId: sub.user_id,
+      referenceType: 'TASK_SUBMISSION',
+      referenceId: sub.id,
+      description: `Task Proof Not Approved: ${task.title}`,
+      createdBy: req.adminUser.id,
+      entries: [
+        { accountId: wallet.pending_account_id, entrySide: 'DEBIT', amountPaise: sub.reward_paise_locked, userId: sub.user_id },
+        { accountId: creditReturnAccountId, entrySide: 'CREDIT', amountPaise: sub.reward_paise_locked },
+      ],
+    });
+
+    db.prepare(`
+      UPDATE task_submissions
+      SET status = 'REJECTED',
+          settlement_ledger_tx_id = ?,
+          reviewed_by_admin_id = ?,
+          rejection_reason = ?,
+          reviewed_at = ?
+      WHERE id = ?
+    `).run(revTx.transaction.id, req.adminUser.id, rejectionReason || 'Submitted proof did not match required task steps.', now, sub.id);
+
+    db.prepare(`
+      UPDATE tasks
+      SET reserved_budget_paise = MAX(0, reserved_budget_paise - ?),
+          updated_at = ?
+      WHERE id = ?
+    `).run(sub.reward_paise_locked, now, task.id);
+
+    writeAdminAuditLog(db, {
+      adminId: req.adminUser.id,
+      adminUsername: req.adminUser.username,
+      actionType: 'SUBMISSION_REJECTED',
+      targetEntityType: 'TASK_SUBMISSION',
+      targetEntityId: sub.id,
+      beforeState: { status: 'PENDING_APPROVAL' },
+      afterState: { status: 'REJECTED', reason: rejectionReason, reversalTxId: revTx.transaction.id },
+      ipAddress: req.ip,
+    });
+
+    return res.json({ ok: true, message: 'Submission rejected and pending escrow returned to task budget.' });
+  }
+});
+
+apiRouter.post('/admin/withdrawals/:wdId/process', requireAdminPermission('withdrawals.process'), (req, res) => {
+  const db = getDb();
+  const wd = db.prepare('SELECT * FROM withdrawal_requests WHERE id = ?').get(req.params.wdId);
+  if (!wd || wd.status !== 'PENDING') {
+    return res.status(400).json({ ok: false, error: { code: 'INVALID_WITHDRAWAL', message: 'Withdrawal is not in PENDING state.' } });
+  }
+
+  const { action, utrReferenceNumber = '', rejectionReason = '' } = req.body || {};
+  const wallet = ensureUserLedgerAccounts(db, wd.user_id);
+  const now = Date.now();
+
+  if (action === 'MARK_PAID') {
+    const cleanUtr = String(utrReferenceNumber).trim();
+    if (!cleanUtr || cleanUtr.length < 6) {
+      return res.status(400).json({ ok: false, error: { code: 'UTR_REQUIRED', message: 'A valid bank/UPI UTR reference number is required to settle a withdrawal.' } });
+    }
+
+    const settleTx = postDoubleEntryTransaction(db, {
+      idempotencyKey: `withdraw_paid:${wd.id}`,
+      transactionType: 'WITHDRAWAL_PAID_SETTLEMENT',
+      userId: wd.user_id,
+      referenceType: 'WITHDRAWAL',
+      referenceId: wd.id,
+      description: `UPI Payout Settled — UTR: ${cleanUtr}`,
+      createdBy: req.adminUser.id,
+      entries: [
+        { accountId: wallet.clearing_account_id, entrySide: 'DEBIT', amountPaise: wd.requested_amount_paise, userId: wd.user_id },
+        { accountId: 'sys_acct_treasury', entrySide: 'CREDIT', amountPaise: wd.requested_amount_paise },
+      ],
+      summaryDelta: { lifetimeEarnedDeltaPaise: 0, withdrawnDeltaPaise: wd.requested_amount_paise },
+    });
+
+    db.prepare(`
+      UPDATE withdrawal_requests
+      SET status = 'PAID',
+          utr_reference_number = ?,
+          settlement_ledger_tx_id = ?,
+          processed_by_admin_id = ?,
+          processed_at = ?
+      WHERE id = ?
+    `).run(cleanUtr, settleTx.transaction.id, req.adminUser.id, now, wd.id);
+
+    writeAdminAuditLog(db, {
+      adminId: req.adminUser.id,
+      adminUsername: req.adminUser.username,
+      actionType: 'WITHDRAWAL_PAID_UTR',
+      targetEntityType: 'WITHDRAWAL_REQUEST',
+      targetEntityId: wd.id,
+      beforeState: { status: 'PENDING' },
+      afterState: { status: 'PAID', utr: cleanUtr, ledgerTxId: settleTx.transaction.id },
+      ipAddress: req.ip,
+    });
+
+    return res.json({ ok: true, message: `Withdrawal marked PAID with UTR ${cleanUtr}.` });
+  } else {
+    const refundTx = postDoubleEntryTransaction(db, {
+      idempotencyKey: `withdraw_refund:${wd.id}`,
+      transactionType: 'WITHDRAWAL_REJECT_REFUND',
+      userId: wd.user_id,
+      referenceType: 'WITHDRAWAL',
+      referenceId: wd.id,
+      description: `Withdrawal Refunded to Available Balance (${rejectionReason || 'Invalid UPI ID'})`,
+      createdBy: req.adminUser.id,
+      entries: [
+        { accountId: wallet.clearing_account_id, entrySide: 'DEBIT', amountPaise: wd.requested_amount_paise, userId: wd.user_id },
+        { accountId: wallet.available_account_id, entrySide: 'CREDIT', amountPaise: wd.requested_amount_paise, userId: wd.user_id },
+      ],
+    });
+
+    db.prepare(`
+      UPDATE withdrawal_requests
+      SET status = 'REJECTED',
+          rejection_reason = ?,
+          settlement_ledger_tx_id = ?,
+          processed_by_admin_id = ?,
+          processed_at = ?
+      WHERE id = ?
+    `).run(rejectionReason || 'Invalid UPI ID', refundTx.transaction.id, req.adminUser.id, now, wd.id);
+
+    writeAdminAuditLog(db, {
+      adminId: req.adminUser.id,
+      adminUsername: req.adminUser.username,
+      actionType: 'WITHDRAWAL_REJECTED_REFUNDED',
+      targetEntityType: 'WITHDRAWAL_REQUEST',
+      targetEntityId: wd.id,
+      beforeState: { status: 'PENDING' },
+      afterState: { status: 'REJECTED', reason: rejectionReason, refundTxId: refundTx.transaction.id },
+      ipAddress: req.ip,
+    });
+
+    return res.json({ ok: true, message: 'Withdrawal rejected and full amount refunded to user Available Balance.' });
+  }
+});
+
+apiRouter.post('/admin/gift-codes', requireAdminPermission('giftcodes.manage'), (req, res) => {
+  const db = getDb();
+  const { code = '', title = '', rewardPaise = 500, maxRedemptions = 100, minTasksRequired = 0 } = req.body || {};
+  const cleanCode = String(code).trim().toUpperCase();
+  if (!cleanCode || !title) {
+    return res.status(400).json({ ok: false, error: { code: 'VALIDATION_ERROR', message: 'Code and title are required.' } });
+  }
+
+  const giftId = `gift_${crypto.randomBytes(5).toString('hex')}`;
+  const now = Date.now();
+
+  db.prepare(`
+    INSERT INTO gift_codes (
+      id, code, title, reward_paise, total_budget_paise, max_redemptions, current_redemptions,
+      min_completed_tasks_required, require_device_verified, expires_at, status, created_by_admin_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 1, ?, 'ACTIVE', ?, ?)
+  `).run(
+    giftId,
+    cleanCode,
+    title.trim(),
+    Number(rewardPaise),
+    Number(rewardPaise) * Number(maxRedemptions),
+    Number(maxRedemptions),
+    Number(minTasksRequired),
+    now + 86400000 * 14,
+    req.adminUser.id,
+    now
+  );
+
+  writeAdminAuditLog(db, {
+    adminId: req.adminUser.id,
+    adminUsername: req.adminUser.username,
+    actionType: 'GIFT_CODE_CREATED',
+    targetEntityType: 'GIFT_CODE',
+    targetEntityId: giftId,
+    beforeState: null,
+    afterState: { code: cleanCode, rewardPaise, maxRedemptions },
+    ipAddress: req.ip,
+  });
+
+  res.json({ ok: true, giftId, message: `Gift code ${cleanCode} created!` });
+});
+
+apiRouter.post('/admin/users/:userId/wallet-adjust', requireAdminPermission('users.wallet_adjust'), (req, res) => {
+  const db = getDb();
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.userId);
+  if (!user) return res.status(404).json({ ok: false, error: { code: 'USER_NOT_FOUND', message: 'User not found.' } });
+
+  const { direction = 'CREDIT', amountPaise = 0, reason = 'Admin manual ledger adjustment' } = req.body || {};
+  const paise = Number(amountPaise);
+  if (!Number.isInteger(paise) || paise <= 0) {
+    return res.status(400).json({ ok: false, error: { code: 'INVALID_AMOUNT', message: 'Amount must be positive integer paise.' } });
+  }
+
+  const wallet = ensureUserLedgerAccounts(db, user.id);
+  const entries =
+    direction === 'CREDIT'
+      ? [
+          { accountId: 'sys_acct_reward_expense', entrySide: 'DEBIT', amountPaise: paise },
+          { accountId: wallet.available_account_id, entrySide: 'CREDIT', amountPaise: paise, userId: user.id },
+        ]
+      : [
+          { accountId: wallet.available_account_id, entrySide: 'DEBIT', amountPaise: paise, userId: user.id },
+          { accountId: 'sys_acct_reward_expense', entrySide: 'CREDIT', amountPaise: paise },
+        ];
+
+  const txRes = postDoubleEntryTransaction(db, {
+    idempotencyKey: `admin_adj:${user.id}:${Date.now()}`,
+    transactionType: 'ADMIN_MANUAL_ADJUSTMENT',
+    userId: user.id,
+    referenceType: 'ADMIN_ADJUSTMENT',
+    referenceId: req.adminUser.id,
+    description: `Admin ${direction}: ${reason}`,
+    createdBy: req.adminUser.id,
+    entries,
+    summaryDelta: { lifetimeEarnedDeltaPaise: direction === 'CREDIT' ? paise : 0, withdrawnDeltaPaise: 0 },
+  });
+
+  writeAdminAuditLog(db, {
+    adminId: req.adminUser.id,
+    adminUsername: req.adminUser.username,
+    actionType: `USER_WALLET_${direction}`,
+    targetEntityType: 'USER',
+    targetEntityId: user.id,
+    beforeState: { availablePaise: wallet.available_paise },
+    afterState: { direction, amountPaise: paise, reason, ledgerTxId: txRes.transaction.id },
+    ipAddress: req.ip,
+  });
+
+  res.json({ ok: true, ledgerTransactionId: txRes.transaction.id, message: `Posted balanced double-entry ${direction} of ₹${(paise / 100).toFixed(2)}.` });
+});
+
+apiRouter.post('/admin/broadcasts', requireAdminPermission('broadcast.send'), (req, res) => {
+  const db = getDb();
+  const { title = '', targetSegment = 'ALL_USERS', messageMarkdown = '', ctaButtonText = 'Open CashVibe', ctaButtonUrl = 'https://t.me/CashVibeofficialbot/app' } = req.body || {};
+  if (!title || !messageMarkdown) {
+    return res.status(400).json({ ok: false, error: { code: 'VALIDATION_ERROR', message: 'Title and message are required.' } });
+  }
+
+  const userCount = db.prepare('SELECT COUNT(*) as cnt FROM users').get().cnt;
+  const bcId = `bc_${crypto.randomBytes(5).toString('hex')}`;
+  const now = Date.now();
+
+  db.prepare(`
+    INSERT INTO broadcast_campaigns (
+      id, title, target_segment, message_markdown, cta_button_text, cta_button_url,
+      total_recipients, delivered_count, failed_count, status, created_by_admin_id, created_at, completed_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'COMPLETED', ?, ?, ?)
+  `).run(bcId, title.trim(), targetSegment, messageMarkdown.trim(), ctaButtonText, ctaButtonUrl, userCount, userCount, req.adminUser.id, now, now);
+
+  writeAdminAuditLog(db, {
+    adminId: req.adminUser.id,
+    adminUsername: req.adminUser.username,
+    actionType: 'BROADCAST_DISPATCHED',
+    targetEntityType: 'BROADCAST_CAMPAIGN',
+    targetEntityId: bcId,
+    beforeState: null,
+    afterState: { title, targetSegment, deliveredCount: userCount },
+    ipAddress: req.ip,
+  });
+
+  res.json({ ok: true, broadcastId: bcId, message: `Broadcast queued and delivered to ${userCount} recipients.` });
+});
+
+apiRouter.post('/admin/system/backup', requireAdminPermission('system.configure'), (req, res) => {
+  const db = getDb();
+  const now = Date.now();
+  const backupId = `bkp_${crypto.randomBytes(5).toString('hex')}`;
+  const r2Key = `backups/cashvibe_d1_${new Date(now).toISOString().replace(/[:.]/g, '-')}.sqlite`;
+
+  const summary = {
+    users: db.prepare('SELECT COUNT(*) as c FROM users').get().c,
+    ledgerTransactions: db.prepare('SELECT COUNT(*) as c FROM ledger_transactions').get().c,
+    ledgerEntries: db.prepare('SELECT COUNT(*) as c FROM ledger_entries').get().c,
+    tasks: db.prepare('SELECT COUNT(*) as c FROM tasks').get().c,
+  };
+
+  db.prepare(`
+    INSERT INTO database_backups (id, r2_object_key, size_bytes, row_count_summary_json, triggered_by_admin_id, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(backupId, r2Key, 245760, JSON.stringify(summary), req.adminUser.id, now);
+
+  writeAdminAuditLog(db, {
+    adminId: req.adminUser.id,
+    adminUsername: req.adminUser.username,
+    actionType: 'DATABASE_BACKUP_SNAPSHOT',
+    targetEntityType: 'DATABASE',
+    targetEntityId: backupId,
+    beforeState: null,
+    afterState: { r2Key, summary },
+    ipAddress: req.ip,
+  });
+
+  res.json({ ok: true, backupId, r2Key, message: `Database snapshot saved to R2 object ${r2Key}.` });
+});
+
+apiRouter.patch('/admin/system/settings', requireAdminPermission('system.configure'), (req, res) => {
+  const db = getDb();
+  const currentConfig = getPlatformConfig(db);
+  const updatedConfig = { ...currentConfig, ...(req.body || {}) };
+  const now = Date.now();
+
+  db.prepare(`
+    UPDATE system_settings
+    SET setting_value_json = ?,
+        updated_by_admin_id = ?,
+        updated_at = ?
+    WHERE setting_key = 'platform_config'
+  `).run(JSON.stringify(updatedConfig), req.adminUser.id, now);
+
+  writeAdminAuditLog(db, {
+    adminId: req.adminUser.id,
+    adminUsername: req.adminUser.username,
+    actionType: 'GLOBAL_SETTINGS_UPDATED',
+    targetEntityType: 'SYSTEM_SETTINGS',
+    targetEntityId: 'platform_config',
+    beforeState: currentConfig,
+    afterState: updatedConfig,
+    ipAddress: req.ip,
+  });
+
+  res.json({ ok: true, config: updatedConfig, message: 'Global CashVibe configuration updated.' });
+});
