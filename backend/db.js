@@ -132,6 +132,302 @@ export function verifyTotpCode(secret, candidateCode) {
   return false;
 }
 
+export const CANONICAL_TABLE_COLUMNS = {
+  system_settings: ['setting_key', 'setting_value_json', 'description', 'updated_by_admin_id', 'updated_at'],
+  admin_users: [
+    'id', 'email', 'username', 'telegram_id', 'password_hash', 'totp_secret', 'totp_enabled',
+    'role_name', 'is_super_owner', 'permissions_json', 'status', 'last_login_at', 'created_at', 'updated_at',
+  ],
+  admin_sessions: ['session_id', 'admin_id', 'token_hash', 'totp_verified', 'ip_address', 'user_agent', 'expires_at', 'created_at'],
+  admin_audit_logs: [
+    'id', 'admin_id', 'admin_username', 'action_type', 'target_entity_type', 'target_entity_id',
+    'before_state_json', 'after_state_json', 'ip_address', 'created_at',
+  ],
+  users: [
+    'id', 'telegram_id', 'username', 'first_name', 'last_name', 'language_code', 'is_telegram_premium',
+    'avatar_url', 'referral_code', 'referred_by_user_id', 'funnel_stage', 'discussion_group_verified',
+    'updates_channel_verified', 'device_verified', 'primary_device_id', 'risk_score', 'risk_tier',
+    'account_status', 'restriction_reason', 'restricted_duplicate_of_user_id', 'checkin_streak_days',
+    'last_checkin_date', 'created_at', 'last_active_at',
+  ],
+  device_profiles: [
+    'device_id', 'device_token_hash', 'hardware_signature_hash', 'platform_os', 'screen_geometry',
+    'webgl_renderer_hash', 'primary_owner_user_id', 'linked_account_count', 'family_sharing_mode',
+    'device_risk_score', 'first_seen_at', 'last_seen_at',
+  ],
+  user_device_sessions: [
+    'id', 'user_id', 'device_id', 'ip_address', 'ip_subnet_prefix', 'asn_number',
+    'is_datacenter_ip', 'relationship_classification', 'session_risk_score', 'created_at', 'last_seen_at',
+  ],
+  device_security_logs: [
+    'id', 'device_id', 'user_id', 'original_owner_user_id', 'event_type', 'details_json', 'ip_address', 'created_at',
+  ],
+  device_change_requests: [
+    'id', 'user_id', 'old_device_id', 'new_device_id', 'new_hardware_signature', 'new_platform_os',
+    'reason', 'status', 'reviewed_by_admin_id', 'admin_note', 'created_at', 'reviewed_at',
+  ],
+  ledger_accounts: [
+    'id', 'account_code', 'user_id', 'account_category', 'normal_balance_side',
+    'total_debits_paise', 'total_credits_paise', 'current_balance_paise', 'version', 'created_at', 'updated_at',
+  ],
+  user_wallet_summaries: [
+    'user_id', 'available_account_id', 'pending_account_id', 'clearing_account_id',
+    'available_paise', 'pending_paise', 'withdrawal_locked_paise', 'lifetime_earned_paise',
+    'withdrawn_paise', 'version', 'updated_at',
+  ],
+  ledger_transactions: [
+    'id', 'idempotency_key', 'transaction_type', 'user_id', 'reference_type', 'reference_id',
+    'total_amount_paise', 'description', 'metadata_json', 'created_by', 'created_at',
+  ],
+  ledger_entries: [
+    'id', 'transaction_id', 'account_id', 'user_id', 'entry_side',
+    'debit_paise', 'credit_paise', 'running_account_balance_paise', 'created_at',
+  ],
+  advertisers: [
+    'id', 'company_name', 'contact_person', 'contact_email', 'escrow_account_id',
+    'total_deposited_paise', 'allocated_budget_paise', 'status', 'created_at',
+  ],
+  tasks: [
+    'id', 'advertiser_id', 'title', 'subtitle', 'detailed_description', 'thumbnail_url',
+    'category', 'verification_type', 'proof_requirement', 'proof_instructions',
+    'reward_paise', 'total_budget_paise', 'reserved_budget_paise', 'spent_budget_paise',
+    'max_user_completions', 'current_completions', 'per_user_completion_limit', 'per_device_completion_cap',
+    'estimated_completion_minutes', 'pending_hold_hours', 'telegram_target_chat_id', 'telegram_invite_link',
+    'bot_admin_verified', 'required_watch_seconds', 'instructions_steps_json', 'instruction_images_json',
+    'tutorial_video_url', 'external_links_json', 'is_featured', 'sort_priority',
+    'scheduled_start_at', 'expires_at', 'status', 'created_at', 'updated_at',
+  ],
+  task_submissions: [
+    'id', 'task_id', 'user_id', 'device_id', 'status', 'reward_paise_locked', 'user_notes',
+    'screenshot_proof_urls_json', 'screenshot_perceptual_hash', 'video_proof_url',
+    'telegram_chat_id', 'telegram_message_id', 'telegram_file_id', 'telegram_message_link',
+    'proof_storage_status', 'proof_file_hash', 'proof_stored_at',
+    'pending_ledger_tx_id', 'settlement_ledger_tx_id', 'reviewed_by_admin_id', 'rejection_reason',
+    'started_at', 'submitted_at', 'reviewed_at',
+  ],
+  referrals: [
+    'id', 'referrer_user_id', 'referred_user_id', 'referred_device_id', 'referred_ip_subnet',
+    'funnel_status', 'referrer_reward_paise', 'referred_welcome_paise', 'ineligibility_reason',
+    'settlement_ledger_tx_id', 'created_at', 'qualified_at',
+  ],
+  reward_rules: ['rule_key', 'config_json', 'is_enabled', 'updated_at'],
+  spin_wheel_slices: ['id', 'label', 'reward_paise', 'probability_weight', 'color_hex', 'daily_global_limit', 'sort_order', 'is_active'],
+  scratch_card_pools: ['id', 'tier_name', 'min_reward_paise', 'max_reward_paise', 'probability_weight', 'accent_color', 'is_active'],
+  user_reward_claims: ['id', 'user_id', 'reward_type', 'claim_day_key', 'amount_paise', 'ledger_tx_id', 'metadata_json', 'created_at'],
+  achievements: ['id', 'code', 'title', 'description', 'icon_name', 'milestone_type', 'target_value', 'reward_paise', 'is_active'],
+  user_achievements: ['id', 'user_id', 'achievement_id', 'ledger_tx_id', 'claimed_at'],
+  gift_codes: [
+    'id', 'code', 'title', 'reward_paise', 'total_budget_paise', 'max_redemptions', 'current_redemptions',
+    'min_completed_tasks_required', 'require_device_verified', 'expires_at', 'status', 'created_by_admin_id', 'created_at',
+  ],
+  gift_code_redemptions: ['id', 'gift_code_id', 'user_id', 'device_id', 'reward_paise', 'ledger_tx_id', 'redeemed_at'],
+  withdrawal_requests: [
+    'id', 'user_id', 'device_id', 'requested_amount_paise', 'platform_fee_paise', 'net_payout_paise',
+    'payout_method', 'upi_vpa', 'bank_account_holder', 'bank_account_number_masked', 'bank_ifsc',
+    'status', 'lock_ledger_tx_id', 'settlement_ledger_tx_id', 'utr_reference_number',
+    'processed_by_admin_id', 'rejection_reason', 'requested_at', 'processed_at',
+  ],
+  broadcast_campaigns: [
+    'id', 'title', 'target_segment', 'message_markdown', 'banner_image_url', 'cta_button_text', 'cta_button_url',
+    'total_recipients', 'delivered_count', 'failed_count', 'status', 'created_by_admin_id', 'created_at', 'completed_at',
+  ],
+  support_tickets: ['id', 'user_id', 'category', 'subject', 'status', 'priority', 'assigned_admin_id', 'created_at', 'updated_at'],
+  support_messages: ['id', 'ticket_id', 'sender_type', 'sender_id', 'sender_name', 'message_text', 'attachment_url', 'created_at'],
+  error_logs: ['id', 'service_surface', 'severity', 'error_code', 'message', 'stack_trace', 'correlation_id', 'user_id', 'created_at'],
+  database_backups: ['id', 'r2_object_key', 'size_bytes', 'row_count_summary_json', 'triggered_by_admin_id', 'created_at'],
+};
+
+const SAFE_COLUMN_DEFAULTS = {
+  setting_value_json: "'{}'",
+  description: "'Migrated setting'",
+  updated_at: () => String(Date.now()),
+  created_at: () => String(Date.now()),
+  last_active_at: () => String(Date.now()),
+  first_seen_at: () => String(Date.now()),
+  last_seen_at: () => String(Date.now()),
+  expires_at: () => String(Date.now() + 86400000),
+  email: () => `'migrated_${crypto.randomBytes(4).toString('hex')}@cashvibe.app'`,
+  username: () => `'user_${crypto.randomBytes(4).toString('hex')}'`,
+  password_hash: "'SETUP_REQUIRED'",
+  totp_secret: () => `'${generateRandomBase32Secret(20)}'`,
+  totp_enabled: '1',
+  role_name: "'SUPPORT_AGENT'",
+  is_super_owner: '0',
+  permissions_json: "'{}'",
+  status: "'ACTIVE'",
+  token_hash: () => `'tok_${crypto.randomBytes(8).toString('hex')}'`,
+  totp_verified: '0',
+  ip_address: "'127.0.0.1'",
+  user_agent: "'Migrated Session'",
+  admin_id: "'admin_super_owner'",
+  admin_username: "'cashbibe@334356'",
+  action_type: "'LEGACY_MIGRATION'",
+  target_entity_type: "'SYSTEM'",
+  telegram_id: () => `'tg_${crypto.randomBytes(5).toString('hex')}'`,
+  first_name: "'Earner'",
+  referral_code: () => `'CV-${crypto.randomBytes(3).toString('hex').toUpperCase()}'`,
+  funnel_stage: "'BOT_STARTED'",
+  risk_tier: "'LOW'",
+  account_status: "'ACTIVE'",
+  device_token_hash: () => `'dtok_${crypto.randomBytes(6).toString('hex')}'`,
+  hardware_signature_hash: "'hw_migrated'",
+  platform_os: "'Android (Telegram WebView)'",
+  screen_geometry: "'412x915'",
+  ip_subnet_prefix: "'127.0.0.0/24'",
+  relationship_classification: "'PRIMARY_OWNER'",
+  event_type: "'PRIMARY_DEVICE_REGISTERED'",
+  details_json: "'{}'",
+};
+
+/**
+ * Inspects an existing SQLite/D1 database and non-destructively repairs any
+ * incompatible simplified tables while preserving and migrating 100% of existing rows.
+ */
+export function inspectAndRepairDatabaseSchema(db, { seedDemoData = true } = {}) {
+  db.pragma('foreign_keys = OFF');
+
+  const existingTables = new Set(
+    db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+      .all()
+      .map((r) => r.name)
+  );
+
+  const repairedTables = [];
+
+  for (const [tableName, requiredCols] of Object.entries(CANONICAL_TABLE_COLUMNS)) {
+    if (!existingTables.has(tableName)) continue;
+
+    const actualCols = db
+      .prepare(`PRAGMA table_info(${tableName})`)
+      .all()
+      .map((c) => c.name);
+    const actualColSet = new Set(actualCols);
+    const missingCols = requiredCols.filter((c) => !actualColSet.has(c));
+
+    if (missingCols.length > 0) {
+      const backupName = `_legacy_backup_${tableName}`;
+      // If a backup table doesn't already exist, rename the simplified incompatible table to _legacy_backup_<table>
+      if (!existingTables.has(backupName)) {
+        db.exec(`ALTER TABLE ${tableName} RENAME TO ${backupName}`);
+        existingTables.add(backupName);
+        existingTables.delete(tableName);
+        repairedTables.push({ tableName, missingCols, backupName });
+      }
+    }
+  }
+
+  // Create all 27 canonical tables, triggers, and indexes
+  const schemaSql = fs.readFileSync(path.resolve(process.cwd(), 'backend/schema.sql'), 'utf8');
+  db.exec(schemaSql);
+  runMigration0010(db);
+
+  // If any _legacy_backup_<table> exists and contains rows, migrate all compatible data into the canonical table
+  const currentAllTables = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '_legacy_backup_%'")
+    .all()
+    .map((r) => r.name);
+
+  const migratedRowCounts = {};
+  for (const backupName of currentAllTables) {
+    const targetTable = backupName.replace(/^_legacy_backup_/, '');
+    if (!CANONICAL_TABLE_COLUMNS[targetTable]) continue;
+
+    const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM ${backupName}`).get();
+    const rowCount = Number(countRow?.cnt || 0);
+    migratedRowCounts[targetTable] = rowCount;
+
+    if (rowCount > 0) {
+      const backupCols = db
+        .prepare(`PRAGMA table_info(${backupName})`)
+        .all()
+        .map((c) => c.name);
+      const backupColSet = new Set(backupCols);
+      const targetInfo = db.prepare(`PRAGMA table_info(${targetTable})`).all();
+
+      const insertCols = [];
+      const selectExprs = [];
+
+      for (const colMeta of targetInfo) {
+        const colName = colMeta.name;
+        if (backupColSet.has(colName)) {
+          insertCols.push(colName);
+          selectExprs.push(colName);
+        } else if (colMeta.notnull === 1 && colMeta.dflt_value === null) {
+          insertCols.push(colName);
+          const fallback = SAFE_COLUMN_DEFAULTS[colName];
+          selectExprs.push(typeof fallback === 'function' ? fallback() : fallback || "''");
+        }
+      }
+
+      if (insertCols.length > 0) {
+        db.exec(
+          `INSERT OR IGNORE INTO ${targetTable} (${insertCols.join(', ')}) SELECT ${selectExprs.join(', ')} FROM ${backupName}`
+        );
+      }
+    }
+  }
+
+  db.pragma('foreign_keys = ON');
+
+  if (seedDemoData) {
+    seedCashVibeDatabase(db);
+  }
+  runMigration0007(db);
+  runMigration0008(db);
+  runMigration0009(db);
+  runMigration0010(db);
+
+  return { repairedTables, migratedRowCounts };
+}
+
+export function getDatabaseHealthReport(db) {
+  const existingTables = new Set(
+    db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+      .all()
+      .map((r) => r.name)
+  );
+  const existingTriggers = new Set(
+    db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+      .all()
+      .map((r) => r.name)
+  );
+
+  const missingTables = [];
+  const incompatibleTables = [];
+  const verifiedTables = [];
+
+  for (const [tableName, requiredCols] of Object.entries(CANONICAL_TABLE_COLUMNS)) {
+    if (!existingTables.has(tableName)) {
+      missingTables.push(tableName);
+      continue;
+    }
+    const actualCols = new Set(
+      db
+        .prepare(`PRAGMA table_info(${tableName})`)
+        .all()
+        .map((c) => c.name)
+    );
+    const missingCols = requiredCols.filter((c) => !actualCols.has(c));
+    if (missingCols.length > 0) {
+      incompatibleTables.push({ tableName, missingCols });
+    } else {
+      verifiedTables.push(tableName);
+    }
+  }
+
+  return {
+    healthy: missingTables.length === 0 && incompatibleTables.length === 0,
+    totalRequiredTables: Object.keys(CANONICAL_TABLE_COLUMNS).length,
+    verifiedTablesCount: verifiedTables.length,
+    missingTables,
+    incompatibleTables,
+    triggersCount: existingTriggers.size,
+  };
+}
+
 let dbInstance = null;
 
 export function getDb() {
@@ -141,15 +437,9 @@ export function getDb() {
   dbInstance.pragma('journal_mode = WAL');
   dbInstance.pragma('foreign_keys = ON');
 
-  const schemaSql = fs.readFileSync(path.resolve(process.cwd(), 'backend/schema.sql'), 'utf8');
-  dbInstance.exec(schemaSql);
-
-  runMigration0010(dbInstance);
-  seedCashVibeDatabase(dbInstance);
-  runMigration0007(dbInstance);
-  runMigration0008(dbInstance);
-  runMigration0009(dbInstance);
-  runMigration0010(dbInstance);
+  inspectAndRepairDatabaseSchema(dbInstance, {
+    seedDemoData: process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEV_PREVIEW === 'true',
+  });
 
   return dbInstance;
 }

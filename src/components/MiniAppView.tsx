@@ -131,9 +131,11 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
 
   const [copiedRef, setCopiedRef] = useState(false);
 
-  const apiHeaders = {
+  const telegramInitData = (window as any)?.Telegram?.WebApp?.initData || '';
+  const apiHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
     'x-cashvibe-dev-user-id': devUserId,
+    ...(telegramInitData ? { 'x-telegram-init-data': telegramInitData } : {}),
   };
 
   const isRestrictedDuplicate =
@@ -167,6 +169,8 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     if (data.ok) {
       showToast(data.message, 'success');
       await onRefresh();
+    } else {
+      showToast(data.error?.message || 'Channel membership verification failed', 'error');
     }
   };
 

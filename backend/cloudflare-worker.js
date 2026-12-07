@@ -197,10 +197,34 @@ export default {
       });
     }
 
-    // 2. Worker Health & D1 Binding Status Endpoint
+    // 2. Worker Health & D1 Binding Status Endpoint (including GET /api/v1/health)
+    let d1TableNames = [];
+    if (env?.D1_DB) {
+      try {
+        const tablesRes = await env.D1_DB.prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name NOT LIKE '_legacy_backup_%'"
+        ).all();
+        d1TableNames = (tablesRes?.results || []).map((r) => r.name);
+      } catch {
+        d1TableNames = [];
+      }
+    }
+
+    const required27Tables = [
+      'system_settings', 'admin_users', 'admin_sessions', 'admin_audit_logs', 'users',
+      'device_profiles', 'user_device_sessions', 'device_security_logs', 'device_change_requests',
+      'ledger_accounts', 'user_wallet_summaries', 'ledger_transactions', 'ledger_entries',
+      'advertisers', 'tasks', 'task_submissions', 'referrals', 'reward_rules',
+      'spin_wheel_slices', 'scratch_card_pools', 'user_reward_claims', 'achievements',
+      'user_achievements', 'gift_codes', 'gift_code_redemptions', 'withdrawal_requests',
+      'broadcast_campaigns', 'support_tickets', 'support_messages', 'error_logs', 'database_backups',
+    ];
+    const tableSet = new Set(d1TableNames);
+    const missingTables = required27Tables.filter((t) => !tableSet.has(t));
+
     return new Response(
       JSON.stringify({
-        ok: true,
+        ok: Boolean(env?.D1_DB) && missingTables.length === 0,
         service: 'CashVibe Shared Backend Worker (JavaScript + grammY + Cloudflare D1)',
         superOwner: {
           telegramId: String(env?.SUPER_ADMIN_ID || '8670903515'),
@@ -211,6 +235,9 @@ export default {
           databaseName: 'cashvibe-db',
           databaseId: '0692fa7a-b07a-427f-abee-8e4425e559ed',
           connected: Boolean(env?.D1_DB),
+          verifiedTableCount: required27Tables.length - missingTables.length,
+          totalRequiredTables: required27Tables.length,
+          missingTables,
         },
         proofStorageArchitecture: {
           provider: 'TELEGRAM_PRIVATE_CHANNEL',
@@ -226,6 +253,8 @@ export default {
         bindingsConfigured: {
           d1Database: Boolean(env?.D1_DB),
           telegramProofChannel: Boolean(env?.TELEGRAM_PROOF_CHANNEL_ID),
+          telegramWebhookSecret: Boolean(env?.TELEGRAM_WEBHOOK_SECRET),
+          deviceFingerprintSecret: Boolean(env?.DEVICE_FINGERPRINT_SECRET),
           queues: Boolean(env?.BROADCAST_QUEUE),
         },
       }),

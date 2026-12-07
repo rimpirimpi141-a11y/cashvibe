@@ -359,7 +359,9 @@ export function processCashVibeBotInteraction(db, { telegramId, username, firstN
       const adminRow = db
         .prepare("SELECT id, username, role_name, is_super_owner FROM admin_users WHERE telegram_id = ? AND status = 'ACTIVE'")
         .get(String(telegramId));
-      const isDevPreview = process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEV_PREVIEW === 'true';
+      const isDevPreview =
+        (process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEV_PREVIEW === 'true') &&
+        String(telegramId) === '819204511';
 
       if (!isTelegramSuperOwner && !adminRow && !isDevPreview) {
         return {

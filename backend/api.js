@@ -22,6 +22,7 @@ import {
   verifyPassword,
   isSetupRequiredHash,
   verifyTotpCode,
+  getDatabaseHealthReport,
 } from './db.js';
 import { ensureUserLedgerAccounts, postDoubleEntryTransaction } from './ledger.js';
 import { processCashVibeBotInteraction, countEligibleSuccessfulReferrals } from './bot.js';
@@ -313,9 +314,48 @@ function mapLedgerToHumanHistory(tx) {
 // 1. PUBLIC & BOOTSTRAP ENDPOINTS
 // ============================================================================
 
+apiRouter.get('/health', (req, res) => {
+  const db = getDb();
+  const schemaReport = getDatabaseHealthReport(db);
+  const ledgerBalance = db
+    .prepare(
+      'SELECT COALESCE(SUM(debit_paise), 0) AS total_debits, COALESCE(SUM(credit_paise), 0) AS total_credits FROM ledger_entries'
+    )
+    .get();
+  const ledgerBalanced = Number(ledgerBalance?.total_debits || 0) === Number(ledgerBalance?.total_credits || 0);
+  const devPreviewAllowed = process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEV_PREVIEW === 'true';
+
+  res.status(schemaReport.healthy && ledgerBalanced ? 200 : 503).json({
+    ok: schemaReport.healthy && ledgerBalanced,
+    service: 'CashVibe Production API & Double-Entry Ledger Engine',
+    environment: process.env.NODE_ENV || 'development',
+    devPreviewAllowed,
+    database: {
+      bindingName: 'D1_DB',
+      databaseName: 'cashvibe-db',
+      databaseId: '0692fa7a-b07a-427f-abee-8e4425e559ed',
+      ...schemaReport,
+    },
+    ledgerIntegrity: {
+      balanced: ledgerBalanced,
+      totalDebitsPaise: Number(ledgerBalance?.total_debits || 0),
+      totalCreditsPaise: Number(ledgerBalance?.total_credits || 0),
+    },
+    secretsConfigured: {
+      telegramBotToken: Boolean(process.env.TELEGRAM_BOT_TOKEN),
+      telegramWebhookSecret: Boolean(process.env.TELEGRAM_WEBHOOK_SECRET),
+      telegramProofChannelId: Boolean(process.env.TELEGRAM_PROOF_CHANNEL_ID),
+      deviceFingerprintSecret: Boolean(process.env.DEVICE_FINGERPRINT_SECRET),
+      superAdminId: Boolean(process.env.SUPER_ADMIN_ID || SUPER_OWNER_TELEGRAM_ID),
+      adminLoginId: Boolean(process.env.ADMIN_LOGIN_ID || SUPER_OWNER_LOGIN_ID),
+    },
+  });
+});
+
 apiRouter.get('/public/bootstrap', (req, res) => {
   const db = getDb();
   const config = getPlatformConfig(db);
+  const devPreviewAllowed = process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEV_PREVIEW === 'true';
   const stats = db
     .prepare(`
       SELECT
@@ -326,15 +366,17 @@ apiRouter.get('/public/bootstrap', (req, res) => {
     `)
     .get();
 
-  const devUsers = db
-    .prepare('SELECT id, first_name, last_name, username, telegram_id, risk_tier, account_status, funnel_stage FROM users ORDER BY created_at ASC')
-    .all();
+  const devUsers = devPreviewAllowed
+    ? db
+        .prepare('SELECT id, first_name, last_name, username, telegram_id, risk_tier, account_status, funnel_stage FROM users ORDER BY created_at ASC')
+        .all()
+    : [];
 
   res.json({
     ok: true,
     platform: {
       ...config,
-      devPreviewAllowed: process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEV_PREVIEW === 'true',
+      devPreviewAllowed,
       publicStats: stats,
       devSimulatedUsers: devUsers,
     },
@@ -342,6 +384,16 @@ apiRouter.get('/public/bootstrap', (req, res) => {
 });
 
 apiRouter.post('/bot/interact', (req, res) => {
+  const devPreviewAllowed = process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEV_PREVIEW === 'true';
+  if (!devPreviewAllowed) {
+    return res.status(403).json({
+      ok: false,
+      error: {
+        code: 'DEV_PREVIEW_DISABLED_IN_PRODUCTION',
+        message: 'Simulated bot interactions are disabled in production. Use the authenticated Telegram webhook (/api/v1/bot/webhook).',
+      },
+    });
+  }
   const db = getDb();
   const { telegramId = '819204511', username = 'arjun_vibe', firstName = 'Arjun', commandText, callbackData } = req.body || {};
   const result = processCashVibeBotInteraction(db, {
@@ -743,11 +795,89 @@ apiRouter.get('/app/state', (req, res) => {
   });
 });
 
+async function checkTelegramChatMembership(botToken, chatIdentifier, telegramUserId) {
+  const url = `https://api.telegram.org/bot${botToken}/getChatMember?chat_id=${encodeURIComponent(
+    chatIdentifier
+  )}&user_id=${encodeURIComponent(telegramUserId)}`;
+  const response = await fetch(url);
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data?.ok || !data?.result) {
+    return {
+      isMember: false,
+      status: 'unknown',
+      error: data?.description || `HTTP ${response.status}`,
+    };
+  }
+  const status = String(data.result.status || '');
+  const isMember =
+    status === 'creator' ||
+    status === 'administrator' ||
+    status === 'member' ||
+    (status === 'restricted' && Boolean(data.result.is_member));
+  return { isMember, status, error: null };
+}
+
 // Force-Join Verification from Mini App
-apiRouter.post('/auth/verify-force-join', (req, res) => {
+apiRouter.post('/auth/verify-force-join', async (req, res) => {
   const db = getDb();
   const user = resolveMiniAppUser(req, db);
   if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
+
+  const config = getPlatformConfig(db);
+  const botToken = String(process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const devPreviewAllowed = process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEV_PREVIEW === 'true';
+  const updatesChannel = config.mandatoryUpdatesChannel || '@cashvibeUpdates';
+  const discussionGroup = config.mandatoryDiscussionGroup || '@Cashvibehelp';
+
+  // In production (or whenever TELEGRAM_BOT_TOKEN is configured and not bypassed by a dev-preview seeded user),
+  // verify real membership in both @cashvibeUpdates and @Cashvibehelp via Telegram Bot API getChatMember.
+  const isSeededDevUser = ['usr_arjun_01', 'usr_sneha_family_02', 'usr_neha_03', 'usr_kabir_04'].includes(user.id);
+  const mustVerifyViaTelegramApi = !devPreviewAllowed || (Boolean(botToken) && (!isSeededDevUser || req.body?.forceLiveTelegramCheck));
+
+  if (mustVerifyViaTelegramApi) {
+    if (!botToken) {
+      return res.status(503).json({
+        ok: false,
+        error: {
+          code: 'TELEGRAM_BOT_TOKEN_MISSING',
+          message: 'Server configuration error: TELEGRAM_BOT_TOKEN is required in production to verify channel membership.',
+        },
+      });
+    }
+
+    try {
+      const [updatesCheck, groupCheck] = await Promise.all([
+        checkTelegramChatMembership(botToken, updatesChannel, user.telegram_id),
+        checkTelegramChatMembership(botToken, discussionGroup, user.telegram_id),
+      ]);
+
+      if (!updatesCheck.isMember || !groupCheck.isMember) {
+        const missingList = [];
+        if (!updatesCheck.isMember) missingList.push(`Updates Channel (${updatesChannel})`);
+        if (!groupCheck.isMember) missingList.push(`Support Group (${discussionGroup})`);
+        return res.status(400).json({
+          ok: false,
+          error: {
+            code: 'CHANNEL_MEMBERSHIP_NOT_VERIFIED',
+            message: `Please join ${missingList.join(' and ')} on Telegram first, then tap Verify again.`,
+            details: {
+              updatesChannel: { chat: updatesChannel, isMember: updatesCheck.isMember, status: updatesCheck.status },
+              discussionGroup: { chat: discussionGroup, isMember: groupCheck.isMember, status: groupCheck.status },
+            },
+          },
+        });
+      }
+    } catch (err) {
+      return res.status(502).json({
+        ok: false,
+        error: {
+          code: 'TELEGRAM_API_UNREACHABLE',
+          message: 'Unable to reach Telegram servers to verify channel membership. Please try again in a moment.',
+          detail: err?.message || String(err),
+        },
+      });
+    }
+  }
 
   const now = Date.now();
   db.prepare(`
@@ -765,7 +895,11 @@ apiRouter.post('/auth/verify-force-join', (req, res) => {
     WHERE referred_user_id = ?
   `).run(user.id);
 
-  res.json({ ok: true, message: 'Support Group and Update Channel membership verified!' });
+  res.json({
+    ok: true,
+    verificationMode: mustVerifyViaTelegramApi ? 'LIVE_TELEGRAM_GET_CHAT_MEMBER' : 'DEV_PREVIEW_SIMULATED',
+    message: 'Support Group and Update Channel membership verified!',
+  });
 });
 
 // ============================================================================
