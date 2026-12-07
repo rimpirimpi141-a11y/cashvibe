@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Bot, Send, Sparkles, ExternalLink, Shield, CheckCircle2, RefreshCw } from 'lucide-react';
+import { apiFetch } from '../utils/api';
 
 interface TelegramBotSimulatorProps {
   activeDevUser: any;
@@ -45,13 +46,13 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
     setLoading(true);
 
     try {
-      const res = await fetch('/api/v1/bot/interact', {
+      const res = await apiFetch('/api/v1/bot/interact', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          telegramId: activeDevUser?.telegram_id || '819204511',
-          username: activeDevUser?.username || 'arjun_vibe',
-          firstName: activeDevUser?.first_name || 'Arjun',
+          telegramId: activeDevUser?.telegram_id || '8670903515',
+          username: activeDevUser?.username || 'cashvibe_owner',
+          firstName: activeDevUser?.first_name || 'CashVibe Owner',
           commandText,
           callbackData,
         }),

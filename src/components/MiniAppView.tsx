@@ -37,6 +37,7 @@ import {
   TASK_CATEGORY_META,
   SafeIllustratedImage,
 } from '../utils/format';
+import { apiFetch } from '../utils/api';
 
 export type MiniAppTab = 'home' | 'tasks' | 'refer' | 'wallet' | 'profile';
 export type HistoryTabKey =
@@ -164,7 +165,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
 
   // Handlers
   const handleVerifyChannels = async () => {
-    const res = await fetch('/api/v1/auth/verify-force-join', { method: 'POST', headers: apiHeaders });
+    const res = await apiFetch('/api/v1/auth/verify-force-join', { method: 'POST', headers: apiHeaders });
     const data = await res.json();
     if (data.ok) {
       showToast(data.message, 'success');
@@ -175,12 +176,12 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
   };
 
   const handleVerifyDevice = async () => {
-    const res = await fetch('/api/v1/device/verify', {
+    const res = await apiFetch('/api/v1/device/verify', {
       method: 'POST',
       headers: apiHeaders,
       body: JSON.stringify({
-        deviceId: user?.primary_device_id || 'dev_primary_01',
-        deviceToken: `tok_${user?.primary_device_id || 'dev_primary_01'}`,
+        deviceId: user?.primary_device_id || `dev_${user?.id || 'primary'}`,
+        deviceToken: `tok_${user?.primary_device_id || user?.id || 'primary'}`,
         hardwareSignature: 'hw_sig_pixel8_adreno740',
         platformOs: navigator.platform || 'Android 15 (Telegram WebView)',
         screenGeometry: `${window.screen.width}x${window.screen.height}@${window.devicePixelRatio || 2}x`,
@@ -203,7 +204,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     if (!newDeviceIdInput.trim() || !deviceChangeReason.trim()) return;
     setSubmittingDeviceChange(true);
     try {
-      const res = await fetch('/api/v1/device/change-request', {
+      const res = await apiFetch('/api/v1/device/change-request', {
         method: 'POST',
         headers: apiHeaders,
         body: JSON.stringify({
@@ -227,7 +228,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
   };
 
   const handleClaimCheckin = async () => {
-    const res = await fetch('/api/v1/rewards/checkin', { method: 'POST', headers: apiHeaders });
+    const res = await apiFetch('/api/v1/rewards/checkin', { method: 'POST', headers: apiHeaders });
     const data = await res.json();
     if (data.ok) {
       showToast(data.message, 'success');
@@ -243,7 +244,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     setLastSpinWin(null);
 
     try {
-      const res = await fetch('/api/v1/rewards/spin', { method: 'POST', headers: apiHeaders });
+      const res = await apiFetch('/api/v1/rewards/spin', { method: 'POST', headers: apiHeaders });
       const data = await res.json();
       if (!data.ok) {
         showToast(data.error?.message || 'Unable to spin right now', 'error');
@@ -274,7 +275,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     if (scratchLoading) return;
     setScratchLoading(true);
     try {
-      const res = await fetch('/api/v1/rewards/scratch', { method: 'POST', headers: apiHeaders });
+      const res = await apiFetch('/api/v1/rewards/scratch', { method: 'POST', headers: apiHeaders });
       const data = await res.json();
       if (!data.ok) {
         showToast(data.error?.message || 'Unable to scratch card right now', 'error');
@@ -298,7 +299,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     if (!giftCodeInput.trim()) return;
     setRedeemingGift(true);
     try {
-      const res = await fetch('/api/v1/rewards/gift-code', {
+      const res = await apiFetch('/api/v1/rewards/gift-code', {
         method: 'POST',
         headers: apiHeaders,
         body: JSON.stringify({ code: giftCodeInput.trim() }),
@@ -319,7 +320,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
   const handleAutoVerifyTask = async (task: any) => {
     setSubmittingTask(true);
     try {
-      const res = await fetch(`/api/v1/tasks/${task.id}/verify-auto`, {
+      const res = await apiFetch(`/api/v1/tasks/${task.id}/verify-auto`, {
         method: 'POST',
         headers: apiHeaders,
       });
@@ -450,7 +451,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
 
     setSubmittingTask(true);
     try {
-      const res = await fetch(`/api/v1/tasks/${task.id}/submit-proof`, {
+      const res = await apiFetch(`/api/v1/tasks/${task.id}/submit-proof`, {
         method: 'POST',
         headers: apiHeaders,
         body: JSON.stringify({
@@ -481,7 +482,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
   const handleRequestWithdrawal = async (e: React.FormEvent) => {
     e.preventDefault();
     const amountPaise = Math.round(Number(withdrawRupeesInput) * 100);
-    const res = await fetch('/api/v1/wallet/withdraw', {
+    const res = await apiFetch('/api/v1/wallet/withdraw', {
       method: 'POST',
       headers: apiHeaders,
       body: JSON.stringify({
@@ -504,7 +505,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
   };
 
   const handleClaimAchievement = async (achId: string) => {
-    const res = await fetch(`/api/v1/rewards/achievements/${achId}/claim`, {
+    const res = await apiFetch(`/api/v1/rewards/achievements/${achId}/claim`, {
       method: 'POST',
       headers: apiHeaders,
     });

@@ -139,31 +139,87 @@ function writeDeviceSecurityLog(db, { deviceId, userId, originalOwnerUserId = nu
   );
 }
 
+function ensureUserPrimaryDevice(db, user) {
+  if (user.primary_device_id) {
+    const existing = db.prepare('SELECT device_id FROM device_profiles WHERE device_id = ?').get(user.primary_device_id);
+    if (existing) return existing.device_id;
+  }
+  const devId = `dev_${user.id}`;
+  const now = Date.now();
+  db.prepare(`
+    INSERT OR IGNORE INTO device_profiles (
+      device_id, device_token_hash, hardware_signature_hash, fingerprint_hash,
+      platform_os, platform, screen_geometry, webgl_renderer_hash,
+      primary_owner_user_id, first_registered_user_id, active_owner_user_id,
+      linked_account_count, associated_account_count, family_sharing_mode,
+      device_risk_score, risk_score, restriction_status, first_seen_at, last_seen_at
+    ) VALUES (?, ?, ?, ?, 'Android 15 (Telegram WebView)', 'Android', '412x915@2.625x', 'Adreno (TM) 740', ?, ?, ?, 1, 1, 0, 10, 10, 'ALLOWED', ?, ?)
+  `).run(devId, `tok_${user.id}`, `hw_${user.id}`, `fp_${user.id}`, user.id, user.id, user.id, now, now);
+
+  db.prepare('UPDATE users SET primary_device_id = ? WHERE id = ?').run(devId, user.id);
+  user.primary_device_id = devId;
+  return devId;
+}
+
 function resolveMiniAppUser(req, db) {
   const isProduction = process.env.NODE_ENV === 'production' && process.env.ALLOW_DEV_PREVIEW !== 'true';
   const initDataRaw = req.headers['x-telegram-init-data'];
 
-  if (initDataRaw && process.env.TELEGRAM_BOT_TOKEN) {
-    const tgUser = verifyTelegramWebAppInitData(initDataRaw, process.env.TELEGRAM_BOT_TOKEN);
-    if (tgUser) {
+  if (initDataRaw) {
+    let tgUser = null;
+    if (process.env.TELEGRAM_BOT_TOKEN) {
+      tgUser = verifyTelegramWebAppInitData(initDataRaw, process.env.TELEGRAM_BOT_TOKEN);
+    } else if (!isProduction) {
+      try {
+        const params = new URLSearchParams(String(initDataRaw));
+        const userJson = params.get('user');
+        if (userJson) tgUser = JSON.parse(userJson);
+      } catch {
+        tgUser = null;
+      }
+    }
+
+    if (tgUser && tgUser.id) {
       let user = db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(String(tgUser.id));
       if (!user) {
         processCashVibeBotInteraction(db, {
-          telegramId: tgUser.id,
-          username: tgUser.username,
-          firstName: tgUser.first_name,
+          telegramId: String(tgUser.id),
+          username: tgUser.username || 'telegram_user',
+          firstName: tgUser.first_name || 'Earner',
           commandText: '/start',
         });
         user = db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(String(tgUser.id));
       }
-      return user;
+      if (user) {
+        ensureUserLedgerAccounts(db, user.id);
+        return user;
+      }
     }
   }
 
   if (!isProduction) {
-    const devUserId = req.headers['x-cashvibe-dev-user-id'] || 'usr_arjun_01';
-    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(String(devUserId));
-    if (user) return user;
+    const devUserId = req.headers['x-cashvibe-dev-user-id'];
+    if (devUserId) {
+      const user = db.prepare('SELECT * FROM users WHERE id = ? OR telegram_id = ?').get(String(devUserId), String(devUserId));
+      if (user) {
+        ensureUserLedgerAccounts(db, user.id);
+        return user;
+      }
+    }
+    let firstExistingUser = db.prepare('SELECT * FROM users ORDER BY created_at ASC LIMIT 1').get();
+    if (!firstExistingUser) {
+      processCashVibeBotInteraction(db, {
+        telegramId: SUPER_OWNER_TELEGRAM_ID,
+        username: 'cashvibe_owner',
+        firstName: 'CashVibe Owner',
+        commandText: '/start',
+      });
+      firstExistingUser = db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(SUPER_OWNER_TELEGRAM_ID);
+    }
+    if (firstExistingUser) {
+      ensureUserLedgerAccounts(db, firstExistingUser.id);
+      return firstExistingUser;
+    }
   }
 
   return null;
@@ -1258,7 +1314,7 @@ apiRouter.post('/tasks/:taskId/verify-auto', (req, res) => {
     return res.status(400).json({ ok: false, error: { code: 'ALREADY_COMPLETED', message: 'You have already completed and received the reward for this task.' } });
   }
 
-  const deviceId = user.primary_device_id || 'dev_primary_01';
+  const deviceId = ensureUserPrimaryDevice(db, user);
   const deviceClaims = db
     .prepare("SELECT COUNT(*) as cnt FROM task_submissions WHERE task_id = ? AND device_id = ? AND status IN ('PENDING_APPROVAL', 'APPROVED')")
     .get(task.id, deviceId).cnt;
@@ -1589,7 +1645,7 @@ apiRouter.post('/tasks/:taskId/submit-proof', async (req, res) => {
     });
   }
 
-  const deviceId = user.primary_device_id || 'dev_primary_01';
+  const deviceId = ensureUserPrimaryDevice(db, user);
   const deviceClaims = db
     .prepare(
       "SELECT COUNT(*) as cnt FROM task_submissions WHERE task_id = ? AND device_id = ? AND user_id != ? AND status IN ('PENDING_APPROVAL', 'APPROVED')"
@@ -2093,7 +2149,7 @@ apiRouter.post('/rewards/gift-code', (req, res) => {
     });
   }
 
-  const deviceId = user.primary_device_id || 'dev_primary_01';
+  const deviceId = ensureUserPrimaryDevice(db, user);
   const alreadyRedeemed = db
     .prepare('SELECT * FROM gift_code_redemptions WHERE gift_code_id = ? AND (user_id = ? OR device_id = ?)')
     .get(gift.id, user.id, deviceId);
@@ -2272,7 +2328,7 @@ apiRouter.post('/wallet/withdraw', (req, res) => {
   `).run(
     wdId,
     user.id,
-    user.primary_device_id || 'dev_primary_01',
+    ensureUserPrimaryDevice(db, user),
     requestedAmountPaise,
     feePaise,
     netPayoutPaise,
@@ -3017,7 +3073,7 @@ apiRouter.post('/admin/tasks', requireAdminPermission('tasks.manage'), (req, res
         tutorial_video_url, external_links_json, is_featured, sort_priority,
         scheduled_start_at, expires_at, status, created_at, updated_at
       ) VALUES (
-        ?, 'adv_01', ?, ?, ?, ?,
+        ?, NULL, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, 0, 0,
         ?, 0, ?, 1,
@@ -3909,7 +3965,7 @@ apiRouter.post('/admin/users/:userId/wallet-adjust', requireAdminPermission('use
         ]
       : [
           { accountId: wallet.available_account_id, entrySide: 'DEBIT', amountPaise: paise, userId: user.id },
-          { accountId: 'sys_acct_reward_expense', entrySide: 'CREDIT', amountPaise: paise },
+          { accountId: 'sys_acct_fee_revenue', entrySide: 'CREDIT', amountPaise: paise },
         ];
 
   const txRes = postDoubleEntryTransaction(db, {

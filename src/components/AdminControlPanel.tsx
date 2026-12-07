@@ -39,6 +39,7 @@ import {
   formatShortDate,
   SafeIllustratedImage,
 } from '../utils/format';
+import { apiFetch } from '../utils/api';
 
 interface AdminControlPanelProps {
   onExitAdmin: () => void;
@@ -232,7 +233,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
   const fetchAdminSetupStatus = async () => {
     try {
-      const res = await fetch('/api/v1/admin/auth/setup-status');
+      const res = await apiFetch('/api/v1/admin/auth/setup-status');
       const data = await res.json();
       if (data.ok) {
         setRequiresInitialSetup(Boolean(data.requiresInitialSetup));
@@ -326,7 +327,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
         page: String(page),
         pageSize: String(pageSize),
       });
-      const res = await fetch(`/api/v1/admin/users?${qs.toString()}`, {
+      const res = await apiFetch(`/api/v1/admin/users?${qs.toString()}`, {
         headers: { 'x-admin-session-token': token },
       });
       const data = await res.json();
@@ -348,7 +349,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     if (!token) return;
     setLoadingBundle(true);
     try {
-      const res = await fetch('/api/v1/admin/dashboard-bundle', {
+      const res = await apiFetch('/api/v1/admin/dashboard-bundle', {
         headers: { 'x-admin-session-token': token },
       });
       const data = await res.json();
@@ -368,7 +369,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     e.preventDefault();
     setAuthLoading(true);
     try {
-      const res = await fetch('/api/v1/admin/auth/setup-initialize', {
+      const res = await apiFetch('/api/v1/admin/auth/setup-initialize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -395,7 +396,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     e.preventDefault();
     setAuthLoading(true);
     try {
-      const res = await fetch('/api/v1/admin/auth/setup-confirm-totp', {
+      const res = await apiFetch('/api/v1/admin/auth/setup-confirm-totp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -424,7 +425,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     e.preventDefault();
     setAuthLoading(true);
     try {
-      const res = await fetch('/api/v1/admin/auth/login', {
+      const res = await apiFetch('/api/v1/admin/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ emailOrUsername, password, totpCode }),
@@ -628,7 +629,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     const url = editingTaskId ? `/api/v1/admin/tasks/${editingTaskId}` : '/api/v1/admin/tasks';
     const method = editingTaskId ? 'PUT' : 'POST';
 
-    const res = await fetch(url, {
+    const res = await apiFetch(url, {
       method,
       headers: adminHeaders,
       body: JSON.stringify(payload),
@@ -645,7 +646,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   };
 
   const handleQuickTaskStatusChange = async (taskId: string, nextStatus: string) => {
-    const res = await fetch(`/api/v1/admin/tasks/${taskId}/status`, {
+    const res = await apiFetch(`/api/v1/admin/tasks/${taskId}/status`, {
       method: 'PATCH',
       headers: adminHeaders,
       body: JSON.stringify({ status: nextStatus }),
@@ -697,7 +698,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       return;
     }
 
-    const res = await fetch('/api/v1/admin/rewards/settings', {
+    const res = await apiFetch('/api/v1/admin/rewards/settings', {
       method: 'PUT',
       headers: adminHeaders,
       body: JSON.stringify({
@@ -754,7 +755,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     targetUserId: string,
     action: 'RELEASE' | 'PERMANENT_RESTRICT'
   ) => {
-    const res = await fetch('/api/v1/admin/devices/review-duplicate', {
+    const res = await apiFetch('/api/v1/admin/devices/review-duplicate', {
       method: 'POST',
       headers: adminHeaders,
       body: JSON.stringify({
@@ -781,7 +782,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     requestId: string,
     decision: 'APPROVE' | 'REJECT'
   ) => {
-    const res = await fetch(`/api/v1/admin/devices/change-requests/${requestId}/review`, {
+    const res = await apiFetch(`/api/v1/admin/devices/change-requests/${requestId}/review`, {
       method: 'POST',
       headers: adminHeaders,
       body: JSON.stringify({
@@ -803,7 +804,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   };
 
   const handleReviewSubmission = async (subId: string, decision: 'APPROVE' | 'REJECT') => {
-    const res = await fetch(`/api/v1/admin/submissions/${subId}/review`, {
+    const res = await apiFetch(`/api/v1/admin/submissions/${subId}/review`, {
       method: 'POST',
       headers: adminHeaders,
       body: JSON.stringify({
@@ -824,7 +825,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   };
 
   const handleProcessWithdrawal = async (wdId: string, action: 'MARK_PAID' | 'REJECT') => {
-    const res = await fetch(`/api/v1/admin/withdrawals/${wdId}/process`, {
+    const res = await apiFetch(`/api/v1/admin/withdrawals/${wdId}/process`, {
       method: 'POST',
       headers: adminHeaders,
       body: JSON.stringify({
@@ -846,7 +847,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
   const handleCreateGiftCode = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch('/api/v1/admin/gift-codes', {
+    const res = await apiFetch('/api/v1/admin/gift-codes', {
       method: 'POST',
       headers: adminHeaders,
       body: JSON.stringify({
@@ -869,7 +870,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
   const handleSendBroadcast = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch('/api/v1/admin/broadcasts', {
+    const res = await apiFetch('/api/v1/admin/broadcasts', {
       method: 'POST',
       headers: adminHeaders,
       body: JSON.stringify({
@@ -892,7 +893,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   const handleUserWalletAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adjustUserId) return;
-    const res = await fetch(`/api/v1/admin/users/${adjustUserId}/wallet-adjust`, {
+    const res = await apiFetch(`/api/v1/admin/users/${adjustUserId}/wallet-adjust`, {
       method: 'POST',
       headers: adminHeaders,
       body: JSON.stringify({
@@ -913,7 +914,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   };
 
   const handleTriggerBackup = async () => {
-    const res = await fetch('/api/v1/admin/system/backup', {
+    const res = await apiFetch('/api/v1/admin/system/backup', {
       method: 'POST',
       headers: adminHeaders,
     });
@@ -927,7 +928,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   };
 
   const handleToggleMaintenance = async (nextState: boolean) => {
-    const res = await fetch('/api/v1/admin/system/settings', {
+    const res = await apiFetch('/api/v1/admin/system/settings', {
       method: 'PATCH',
       headers: adminHeaders,
       body: JSON.stringify({ maintenanceMode: nextState }),
