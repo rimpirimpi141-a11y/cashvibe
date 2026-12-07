@@ -20,7 +20,7 @@ import { MiniAppView, MiniAppTab } from './components/MiniAppView';
 import { TelegramBotSimulator } from './components/TelegramBotSimulator';
 import { AdminControlPanel } from './components/AdminControlPanel';
 import { formatPaise } from './utils/format';
-import { apiFetch } from './utils/api';
+import { apiFetch, getTelegramInitData } from './utils/api';
 
 type SurfaceMode = 'MINI_APP' | 'BROWSER_GATE' | 'BOT_SIMULATOR' | 'ADMIN_PANEL';
 
@@ -29,15 +29,26 @@ export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(false);
   const [surface, setSurface] = useState<SurfaceMode>(() => {
     if (window.location.pathname.startsWith('/admin')) return 'ADMIN_PANEL';
-    // If opened inside real Telegram WebView, go directly to MINI_APP; in AI Studio Preview default to MINI_APP with Dev Switcher bar
     return 'MINI_APP';
   });
   const [miniAppTab, setMiniAppTab] = useState<MiniAppTab>('home');
-  const [devUserId, setDevUserId] = useState<string>('usr_arjun_01');
+  const [devUserId, setDevUserId] = useState<string>('');
 
   const [bootstrapData, setBootstrapData] = useState<any | null>(null);
   const [appState, setAppState] = useState<any | null>(null);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+
+  useEffect(() => {
+    try {
+      const webApp = (window as any)?.Telegram?.WebApp;
+      if (webApp) {
+        webApp.ready?.();
+        webApp.expand?.();
+      }
+    } catch {
+      // Ignore if outside Telegram WebView
+    }
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -57,12 +68,12 @@ export default function App() {
 
   const loadBootstrapAndState = useCallback(async () => {
     try {
-      const telegramInitData = (window as any)?.Telegram?.WebApp?.initData || '';
-      const headers: Record<string, string> = {
-        'x-cashvibe-dev-user-id': devUserId,
-      };
+      const telegramInitData = getTelegramInitData();
+      const headers: Record<string, string> = {};
       if (telegramInitData) {
         headers['x-telegram-init-data'] = telegramInitData;
+      } else if (devUserId) {
+        headers['x-cashvibe-dev-user-id'] = devUserId;
       }
 
       const [bootRes, stateRes] = await Promise.all([
@@ -72,6 +83,15 @@ export default function App() {
       const bootJson = await bootRes.json();
       if (bootJson.ok) {
         setBootstrapData(bootJson.platform);
+        if (
+          bootJson.platform?.devPreviewAllowed &&
+          !telegramInitData &&
+          !devUserId &&
+          Array.isArray(bootJson.platform?.devSimulatedUsers) &&
+          bootJson.platform.devSimulatedUsers.length > 0
+        ) {
+          setDevUserId(bootJson.platform.devSimulatedUsers[0].id);
+        }
         // In production (when devPreviewAllowed is false), if opened in a regular browser outside Telegram WebApp and not on /admin, show the Telegram-only Browser Gate
         if (
           !bootJson.platform?.devPreviewAllowed &&

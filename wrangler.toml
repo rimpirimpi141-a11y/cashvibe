@@ -14,8 +14,11 @@ ADMIN_LOGIN_ID = "cashbibe@334356"
 TELEGRAM_BOT_USERNAME = "CashVibeofficialbot"
 MANDATORY_UPDATES_CHANNEL_ID = "@cashvibeUpdates"
 MANDATORY_DISCUSSION_GROUP_ID = "@Cashvibehelp"
-# Set TELEGRAM_PROOF_CHANNEL_ID via `npx wrangler secret put TELEGRAM_PROOF_CHANNEL_ID` (or here in [vars])
-# to the numeric chat_id (-100...) of the private proof channel https://t.me/+X8UMeAAey_xjOTll
+# Set secrets via Wrangler CLI:
+#   npx wrangler secret put TELEGRAM_BOT_TOKEN
+#   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+#   npx wrangler secret put PROOF_STORAGE_CHANNEL_ID
+#   npx wrangler secret put DEVICE_FINGERPRINT_SECRET
 
 # 1. REQUIRED: Existing Production Cloudflare D1 Database (cashvibe-db)
 [[d1_databases]]
@@ -25,7 +28,7 @@ database_id = "0692fa7a-b07a-427f-abee-8e4425e559ed"
 migrations_dir = "migrations"
 
 # 2. PROOF STORAGE: Private Telegram Channel (https://t.me/+X8UMeAAey_xjOTll)
-# User proof images are posted directly via the Telegram Bot API (sendPhoto) to TELEGRAM_PROOF_CHANNEL_ID.
+# User proof images are posted directly via the Telegram Bot API (sendPhoto) to PROOF_STORAGE_CHANNEL_ID / TELEGRAM_PROOF_CHANNEL_ID.
 # Only message_id, chat_id, file_id, and https://t.me/c/<channel_id>/<message_id> are stored in D1.
 
 # 3. OPTIONAL (Scale-Up Only): Cloudflare Queues for High-Volume Async Broadcasts

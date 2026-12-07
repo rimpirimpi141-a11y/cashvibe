@@ -111,10 +111,10 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     String(Math.max(10, Math.round((config?.minWithdrawalPaise || 5000) / 100)))
   );
   const [payoutMethod, setPayoutMethod] = useState<'UPI_ID' | 'BANK_IMPS'>('UPI_ID');
-  const [upiVpa, setUpiVpa] = useState('arjunverma@okicici');
-  const [bankHolder, setBankHolder] = useState('Arjun Verma');
-  const [bankAccount, setBankAccount] = useState('918273645512');
-  const [bankIfsc, setBankIfsc] = useState('HDFC0001234');
+  const [upiVpa, setUpiVpa] = useState('');
+  const [bankHolder, setBankHolder] = useState('');
+  const [bankAccount, setBankAccount] = useState('');
+  const [bankIfsc, setBankIfsc] = useState('');
 
   // 6-Tab User History Centre State
   const [activeHistoryTab, setActiveHistoryTab] = useState<HistoryTabKey>('TRANSACTIONS');
@@ -135,8 +135,11 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
   const telegramInitData = (window as any)?.Telegram?.WebApp?.initData || '';
   const apiHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
-    'x-cashvibe-dev-user-id': devUserId,
-    ...(telegramInitData ? { 'x-telegram-init-data': telegramInitData } : {}),
+    ...(telegramInitData
+      ? { 'x-telegram-init-data': telegramInitData }
+      : devUserId
+      ? { 'x-cashvibe-dev-user-id': devUserId }
+      : {}),
   };
 
   const isRestrictedDuplicate =

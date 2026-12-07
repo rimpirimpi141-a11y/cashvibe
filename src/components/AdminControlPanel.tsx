@@ -127,7 +127,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   const [taskEstMinutes, setTaskEstMinutes] = useState('3');
   const [taskStatus, setTaskStatus] = useState<
     'DRAFT' | 'ACTIVE' | 'PAUSED' | 'EXPIRED' | 'COMPLETED' | 'REJECTED'
-  >('ACTIVE');
+  >('DRAFT');
   const [taskStartsAt, setTaskStartsAt] = useState(() =>
     new Date().toISOString().slice(0, 16)
   );
@@ -520,7 +520,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     setTaskMaxUsers('250');
     setTaskPerUserLimit('1');
     setTaskEstMinutes('3');
-    setTaskStatus('ACTIVE');
+    setTaskStatus('DRAFT');
     setTaskSteps([
       {
         stepNumber: 1,

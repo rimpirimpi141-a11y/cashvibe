@@ -32,7 +32,7 @@ export const OFFICIAL_TELEGRAM_LINKS = {
 };
 
 // ============================================================================
-// CANONICAL PRODUCTION SCHEMA SPECIFICATION (31 TABLES, 27 INDEXES, 8 TRIGGERS)
+// CANONICAL PRODUCTION SCHEMA SPECIFICATION (31 TABLES, 28 INDEXES, 8 TRIGGERS)
 // ============================================================================
 
 export const REQUIRED_SCHEMA_SPEC = {
@@ -408,6 +408,7 @@ export function getDatabaseHealthReport(db) {
 
   let superOwnerOk = false;
   let superOwnerSetupRequired = false;
+  let superOwnerCredentialsPreserved = false;
   try {
     const so = db.prepare(`
       SELECT id, email, telegram_id, role_name, is_super_owner, status, password_hash, totp_secret, totp_enabled
@@ -423,6 +424,13 @@ export function getDatabaseHealthReport(db) {
     superOwnerSetupRequired = Boolean(
       so && (isSetupRequiredHash(so.password_hash) || so.totp_secret === 'SETUP_REQUIRED' || so.totp_enabled === 0)
     );
+    superOwnerCredentialsPreserved = Boolean(
+      so &&
+      !isSetupRequiredHash(so.password_hash) &&
+      so.totp_secret &&
+      so.totp_secret !== 'SETUP_REQUIRED' &&
+      so.totp_enabled === 1
+    );
   } catch {
     superOwnerOk = false;
   }
@@ -437,6 +445,7 @@ export function getDatabaseHealthReport(db) {
 
   let ledgerAccountsOk = false;
   let ledgerBalanced = false;
+  let ledgerBalancedPerTransaction = false;
   let zeroFictitiousBalanceOk = false;
   try {
     const sysAccounts = db.prepare(`
@@ -462,10 +471,47 @@ export function getDatabaseHealthReport(db) {
       SELECT COALESCE(SUM(debit_paise), 0) AS total_debits, COALESCE(SUM(credit_paise), 0) AS total_credits
       FROM ledger_entries
     `).get();
-    ledgerBalanced = totals.total_debits === totals.total_credits;
+    const unbalancedTxRow = db.prepare(`
+      SELECT COUNT(*) AS unbalanced_count
+      FROM ledger_transactions lt
+      LEFT JOIN (
+        SELECT
+          transaction_id,
+          COALESCE(SUM(debit_paise), 0) AS tx_debits,
+          COALESCE(SUM(credit_paise), 0) AS tx_credits
+        FROM ledger_entries
+        GROUP BY transaction_id
+      ) le ON le.transaction_id = lt.id
+      WHERE COALESCE(le.tx_debits, 0) != COALESCE(le.tx_credits, 0)
+         OR COALESCE(le.tx_debits, 0) != lt.total_amount_paise
+    `).get();
+    const orphanEntryRow = db.prepare(`
+      SELECT COUNT(*) AS orphan_count
+      FROM ledger_entries le
+      LEFT JOIN ledger_transactions lt ON lt.id = le.transaction_id
+      WHERE lt.id IS NULL
+    `).get();
+
+    ledgerBalancedPerTransaction =
+      (unbalancedTxRow?.unbalanced_count || 0) === 0 &&
+      (orphanEntryRow?.orphan_count || 0) === 0;
+    ledgerBalanced = totals.total_debits === totals.total_credits && ledgerBalancedPerTransaction;
   } catch {
     ledgerAccountsOk = false;
     ledgerBalanced = false;
+    ledgerBalancedPerTransaction = false;
+  }
+
+  let spinProbabilityTotal = 0;
+  let scratchProbabilityTotal = 0;
+  try {
+    spinProbabilityTotal =
+      db.prepare(`SELECT COALESCE(SUM(probability_weight), 0) AS total FROM spin_wheel_slices WHERE is_active = 1`).get()?.total || 0;
+    scratchProbabilityTotal =
+      db.prepare(`SELECT COALESCE(SUM(probability_weight), 0) AS total FROM scratch_card_pools WHERE is_active = 1`).get()?.total || 0;
+  } catch {
+    spinProbabilityTotal = 0;
+    scratchProbabilityTotal = 0;
   }
 
   let fkViolations = [];
@@ -485,6 +531,8 @@ export function getDatabaseHealthReport(db) {
       ledgerAccountsOk &&
       zeroFictitiousBalanceOk &&
       ledgerBalanced &&
+      spinProbabilityTotal === 100 &&
+      scratchProbabilityTotal === 100 &&
       fkViolations.length === 0,
     schema: integrity,
     triggers: {
@@ -499,10 +547,14 @@ export function getDatabaseHealthReport(db) {
     },
     superOwnerConfigured: superOwnerOk,
     superOwnerSetupRequired,
+    superOwnerCredentialsPreserved,
     systemSettingsConfigured: systemSettingsOk,
     ledgerAccountsConfigured: ledgerAccountsOk,
     zeroFictitiousBalanceVerified: zeroFictitiousBalanceOk,
     doubleEntryLedgerBalanced: ledgerBalanced,
+    doubleEntryLedgerBalancedPerTransaction: ledgerBalancedPerTransaction,
+    spinProbabilityTotal,
+    scratchProbabilityTotal,
     foreignKeyViolationsCount: fkViolations.length
   };
 }
@@ -511,7 +563,9 @@ export function inspectAndRepairDatabaseSchema(db) {
   const schemaPath = path.join(__dirname, 'schema.sql');
   if (fs.existsSync(schemaPath)) {
     const schemaSql = fs.readFileSync(schemaPath, 'utf-8');
-    db.exec(schemaSql);
+    db.transaction(() => {
+      db.exec(schemaSql);
+    })();
   }
   return getDatabaseHealthReport(db);
 }
@@ -528,22 +582,13 @@ export function getDb() {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
 
-  const schemaPath = path.join(__dirname, 'schema.sql');
-  const schemaSql = fs.readFileSync(schemaPath, 'utf-8');
-  db.exec(schemaSql);
-
-  // If the local SQLite database had legacy/mismatched tables or fake demo rows from an older run,
-  // apply the canonical one-time clean initialization script so local SQLite matches D1 100%.
-  const health = getDatabaseHealthReport(db);
-  const hasLegacyFakeUser = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM users WHERE id IN ('usr_arjun_01', 'usr_sneha_family_02', 'usr_neha_03', 'usr_kabir_04')`)
-    .get()?.cnt > 0;
-  if (!health.healthy || hasLegacyFakeUser) {
-    const canonicalResetPath = path.join(process.cwd(), 'CASHVIBE_FINAL_PRODUCTION_DATABASE.sql');
-    if (fs.existsSync(canonicalResetPath)) {
-      const resetSql = fs.readFileSync(canonicalResetPath, 'utf-8');
-      db.exec(resetSql);
-    }
+  const integrity = verifyDatabaseIntegrity(db);
+  if (!integrity.healthy) {
+    const schemaPath = path.join(__dirname, 'schema.sql');
+    const schemaSql = fs.readFileSync(schemaPath, 'utf-8');
+    db.transaction(() => {
+      db.exec(schemaSql);
+    })();
   }
 
   dbInstance = db;

@@ -56,23 +56,35 @@ export function getWithdrawalReferralEligibility(db, userId, config = null) {
 }
 
 export function verifyTelegramWebAppInitData(initDataRaw, botToken) {
-  if (!initDataRaw || !botToken) return null;
+  const cleanToken = String(botToken || '').trim();
+  const rawStr = String(initDataRaw || '').trim();
+  if (!rawStr || !cleanToken) return null;
   try {
-    const params = new URLSearchParams(initDataRaw);
+    let normalizedInitData = rawStr;
+    if (normalizedInitData.startsWith('tgWebAppData=')) {
+      const outer = new URLSearchParams(normalizedInitData);
+      normalizedInitData = outer.get('tgWebAppData') || normalizedInitData;
+    }
+
+    const params = new URLSearchParams(normalizedInitData);
     const hash = params.get('hash');
-    if (!hash) return null;
+    if (!hash || !/^[0-9a-fA-F]{64}$/.test(hash)) return null;
     params.delete('hash');
 
     const sortedKeys = Array.from(params.keys()).sort();
     const dataCheckString = sortedKeys.map((k) => `${k}=${params.get(k)}`).join('\n');
 
-    const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+    const secretKey = crypto.createHmac('sha256', 'WebAppData').update(cleanToken).digest();
     const calculatedHash = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
 
-    if (calculatedHash !== hash) return null;
+    const calcBuf = Buffer.from(calculatedHash, 'hex');
+    const provBuf = Buffer.from(hash, 'hex');
+    if (calcBuf.length !== provBuf.length || !crypto.timingSafeEqual(calcBuf, provBuf)) {
+      return null;
+    }
 
     const authDate = Number(params.get('auth_date') || 0);
-    if (Date.now() / 1000 - authDate > 86400) return null;
+    if (!authDate || Date.now() / 1000 - authDate > 86400) return null;
 
     const userJson = params.get('user');
     return userJson ? JSON.parse(userJson) : null;
@@ -400,7 +412,8 @@ apiRouter.get('/health', (req, res) => {
     secretsConfigured: {
       telegramBotToken: Boolean(process.env.TELEGRAM_BOT_TOKEN),
       telegramWebhookSecret: Boolean(process.env.TELEGRAM_WEBHOOK_SECRET),
-      telegramProofChannelId: Boolean(process.env.TELEGRAM_PROOF_CHANNEL_ID),
+      telegramProofChannelId: Boolean(process.env.PROOF_STORAGE_CHANNEL_ID || process.env.TELEGRAM_PROOF_CHANNEL_ID),
+      proofStorageChannelId: Boolean(process.env.PROOF_STORAGE_CHANNEL_ID || process.env.TELEGRAM_PROOF_CHANNEL_ID),
       deviceFingerprintSecret: Boolean(process.env.DEVICE_FINGERPRINT_SECRET),
       superAdminId: Boolean(process.env.SUPER_ADMIN_ID || SUPER_OWNER_TELEGRAM_ID),
       adminLoginId: Boolean(process.env.ADMIN_LOGIN_ID || SUPER_OWNER_LOGIN_ID),
@@ -451,7 +464,13 @@ apiRouter.post('/bot/interact', (req, res) => {
     });
   }
   const db = getDb();
-  const { telegramId = '819204511', username = 'arjun_vibe', firstName = 'Arjun', commandText, callbackData } = req.body || {};
+  const {
+    telegramId = SUPER_OWNER_TELEGRAM_ID,
+    username = 'cashvibe_owner',
+    firstName = 'CashVibe Owner',
+    commandText,
+    callbackData,
+  } = req.body || {};
   const result = processCashVibeBotInteraction(db, {
     telegramId,
     username,
@@ -461,6 +480,8 @@ apiRouter.post('/bot/interact', (req, res) => {
   });
   res.json({ ok: true, botResponse: result });
 });
+
+const processedWebhookUpdateIds = new Set();
 
 // Production Telegram Bot Webhook Endpoint (verifies X-Telegram-Bot-Api-Secret-Token header when TELEGRAM_WEBHOOK_SECRET is configured)
 apiRouter.post('/bot/webhook', (req, res) => {
@@ -474,6 +495,19 @@ apiRouter.post('/bot/webhook', (req, res) => {
 
   const db = getDb();
   const update = req.body || {};
+
+  // Duplicate update protection for Telegram webhook retries
+  if (update.update_id !== undefined && update.update_id !== null) {
+    const updateKey = String(update.update_id);
+    if (processedWebhookUpdateIds.has(updateKey)) {
+      return res.json({ ok: true, handled: false, status: 'DUPLICATE_UPDATE_IGNORED', updateId: update.update_id });
+    }
+    processedWebhookUpdateIds.add(updateKey);
+    if (processedWebhookUpdateIds.size > 1000) {
+      const oldest = processedWebhookUpdateIds.values().next().value;
+      processedWebhookUpdateIds.delete(oldest);
+    }
+  }
 
   // Automatically discover the numeric chat_id (-100...) when the bot is added as admin to the private proof channel
   // or when a channel_post is published inside the private proof channel (https://t.me/+X8UMeAAey_xjOTll).
@@ -885,10 +919,9 @@ apiRouter.post('/auth/verify-force-join', async (req, res) => {
   const updatesChannel = config.mandatoryUpdatesChannel || '@cashvibeUpdates';
   const discussionGroup = config.mandatoryDiscussionGroup || '@Cashvibehelp';
 
-  // In production (or whenever TELEGRAM_BOT_TOKEN is configured and not bypassed by a dev-preview seeded user),
+  // In production (or whenever forceLiveTelegramCheck is requested with TELEGRAM_BOT_TOKEN configured),
   // verify real membership in both @cashvibeUpdates and @Cashvibehelp via Telegram Bot API getChatMember.
-  const isSeededDevUser = ['usr_arjun_01', 'usr_sneha_family_02', 'usr_neha_03', 'usr_kabir_04'].includes(user.id);
-  const mustVerifyViaTelegramApi = !devPreviewAllowed || (Boolean(botToken) && (!isSeededDevUser || req.body?.forceLiveTelegramCheck));
+  const mustVerifyViaTelegramApi = !devPreviewAllowed || (Boolean(botToken) && Boolean(req.body?.forceLiveTelegramCheck));
 
   if (mustVerifyViaTelegramApi) {
     if (!botToken) {
@@ -1708,9 +1741,32 @@ apiRouter.post('/tasks/:taskId/submit-proof', async (req, res) => {
   const config = getPlatformConfig(db);
   const botToken = process.env.TELEGRAM_BOT_TOKEN || '';
   const channelChatId =
+    process.env.PROOF_STORAGE_CHANNEL_ID ||
     process.env.TELEGRAM_PROOF_CHANNEL_ID ||
     config.telegramProofChannelId ||
     '';
+
+  // Record initial PENDING_UPLOAD state prior to sending to the private Telegram storage channel
+  db.prepare(`
+    INSERT OR REPLACE INTO task_submissions (
+      id, task_id, user_id, device_id, status, reward_paise_locked, user_notes,
+      screenshot_proof_urls_json, screenshot_perceptual_hash, video_proof_url,
+      telegram_chat_id, telegram_message_id, telegram_file_id, telegram_message_link,
+      proof_storage_status, proof_file_hash, proof_stored_at,
+      pending_ledger_tx_id, settlement_ledger_tx_id, started_at, submitted_at
+    ) VALUES (?, ?, ?, ?, 'STARTED', ?, ?, '[]', ?, NULL, NULL, NULL, NULL, NULL, 'PENDING_UPLOAD', ?, NULL, NULL, NULL, ?, ?)
+  `).run(
+    subId,
+    task.id,
+    user.id,
+    deviceId,
+    task.reward_paise,
+    cleanNotes,
+    perceptualHash,
+    validatedImage.proofFileHash,
+    existingSub?.started_at || now,
+    now
+  );
 
   // 3. Send proof image to the private Telegram storage channel before finalizing submission or crediting pending escrow
   let tgStorageResult;
@@ -2966,7 +3022,7 @@ function validateAndSanitizeTaskPayload(body) {
     estimatedCompletionMinutes = 3,
     scheduledStartAt = Date.now(),
     expiresAt = Date.now() + 86400000 * 30,
-    status = 'ACTIVE',
+    status = 'DRAFT',
     tutorialVideoUrl = '',
     telegramTargetChatId = '',
     externalUrl = '',

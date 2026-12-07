@@ -359,11 +359,8 @@ export function processCashVibeBotInteraction(db, { telegramId, username, firstN
       const adminRow = db
         .prepare("SELECT id, username, role_name, is_super_owner FROM admin_users WHERE telegram_id = ? AND status = 'ACTIVE'")
         .get(String(telegramId));
-      const isDevPreview =
-        (process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEV_PREVIEW === 'true') &&
-        String(telegramId) === '819204511';
 
-      if (!isTelegramSuperOwner && !adminRow && !isDevPreview) {
+      if (!isTelegramSuperOwner && !adminRow) {
         return {
           text: `⛔ *Unauthorized Access*\n\nThis command is restricted to the CashVibe Super Owner (\`${superAdminId}\`) and authorized platform administrators.`,
           inlineButtons: [[{ text: '🚀 Launch CashVibe Mini App', action: 'OPEN_MINI_APP' }]],
@@ -374,7 +371,7 @@ export function processCashVibeBotInteraction(db, { telegramId, username, firstN
       const pendingSubs = db.prepare("SELECT COUNT(*) as cnt FROM task_submissions WHERE status = 'PENDING_APPROVAL'").get().cnt;
       const pendingWds = db.prepare("SELECT COUNT(*) as cnt FROM withdrawal_requests WHERE status = 'PENDING'").get().cnt;
       const restrictedUsers = db.prepare("SELECT COUNT(*) as cnt FROM users WHERE account_status != 'ACTIVE' OR risk_tier = 'RESTRICTED'").get().cnt;
-      const roleBadge = isTelegramSuperOwner || adminRow?.is_super_owner === 1 ? 'PERMANENT SUPER OWNER' : adminRow?.role_name || 'PREVIEW_ADMIN';
+      const roleBadge = isTelegramSuperOwner || adminRow?.is_super_owner === 1 ? 'PERMANENT SUPER OWNER' : adminRow?.role_name || 'ADMIN';
 
       return {
         text:

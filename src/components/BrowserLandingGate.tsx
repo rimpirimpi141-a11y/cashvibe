@@ -31,10 +31,10 @@ export const BrowserLandingGate: React.FC<BrowserLandingGateProps> = ({
   const supportGroupUrl = platform?.supportGroupUrl || 'https://t.me/Cashvibehelp';
   const updateChannelUrl = platform?.updateChannelUrl || 'https://t.me/cashvibeUpdates';
   const publicStats = platform?.publicStats || {
-    total_users: 4,
-    total_tasks_completed: 2,
-    total_earned_paise: 16900,
-    total_withdrawn_paise: 5000,
+    total_users: 0,
+    total_tasks_completed: 0,
+    total_earned_paise: 0,
+    total_withdrawn_paise: 0,
   };
 
   return (

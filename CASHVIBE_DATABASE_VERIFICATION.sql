@@ -1,17 +1,23 @@
 -- ============================================================================
--- CASHVIBE — PRODUCTION DATABASE VERIFICATION SCRIPT
+-- CASHVIBE — PRODUCTION DATABASE VERIFICATION SCRIPT (18 DIAGNOSTIC CHECKS)
 -- Target Platform : Cloudflare D1 (SQLite)
 -- Database Name   : cashvibe-db
 -- Database ID     : 0692fa7a-b07a-427f-abee-8e4425e559ed
 -- ============================================================================
 -- PURPOSE:
 --   Run this verification script AFTER executing `CASHVIBE_FINAL_PRODUCTION_DATABASE.sql`
---   to confirm that all 31 required tables, critical columns, 28 indexes, 8 triggers,
---   foreign keys, Super Owner setup state, system settings, zero-balance double-entry
---   ledger accounts, and Telegram proof metadata columns are 100% ready for launch.
+--   to confirm that all 31 required tables, all backend-required columns, 28 indexes,
+--   8 triggers, canonical column defaults, preserved Super Owner password hash &
+--   TOTP configuration (`totp_enabled = 1`), system settings, zero-balance double-entry
+--   ledger accounts, per-transaction ledger balance, separate spin/scratch probability
+--   totals (100% each), and Telegram proof metadata columns are 100% ready for launch.
 --
 -- EXPECTED OUTPUT:
---   Every row returned by this query MUST show `status = 'PASS'`.
+--   Every row (Checks 1 through 18) returned by this query MUST show `status = 'PASS'`.
+--
+-- FOREIGN KEY INTEGRITY CHECK (Run as a separate D1 command if desired):
+--   npx wrangler d1 execute cashvibe-db --remote --command="PRAGMA foreign_key_check;"
+--   (Expected output: 0 rows returned = 0 foreign key violations)
 -- ============================================================================
 
 SELECT
@@ -127,16 +133,14 @@ FROM (
 
     UNION ALL
 
-    -- 4. Verify Super Owner record (Telegram ID 8670903515, Login ID cashbibe@334356)
+    -- 4. Verify Super Owner exists with canonical identity (cashbibe@334356 / Telegram ID 8670903515)
     SELECT
         4 AS check_order,
-        '04_SUPER_OWNER_RECORD' AS check_name,
+        '04_SUPER_OWNER_IDENTITY' AS check_name,
         '1' AS expected_result,
         CAST(COUNT(*) AS TEXT) AS actual_result
     FROM admin_users
-    WHERE id = 'admin_super_owner'
-      AND email = 'cashbibe@334356'
-      AND username = 'cashbibe@334356'
+    WHERE email = 'cashbibe@334356'
       AND telegram_id = '8670903515'
       AND role_name = 'SUPER_OWNER'
       AND is_super_owner = 1
@@ -144,26 +148,56 @@ FROM (
 
     UNION ALL
 
-    -- 5. Verify Super Owner is in valid SETUP_REQUIRED state OR completed real TOTP setup
+    -- 5. Verify Super Owner password_hash is preserved and NOT 'SETUP_REQUIRED'
     SELECT
         5 AS check_order,
-        '05_SUPER_OWNER_AUTH_STATE_VALID' AS check_name,
+        '05_SUPER_OWNER_PASSWORD_HASH_PRESERVED' AS check_name,
         '1' AS expected_result,
         CAST(COUNT(*) AS TEXT) AS actual_result
     FROM admin_users
-    WHERE id = 'admin_super_owner'
-      AND (
-        (password_hash = 'SETUP_REQUIRED' AND totp_secret = 'SETUP_REQUIRED' AND totp_enabled = 0)
-        OR
-        (password_hash != 'SETUP_REQUIRED' AND totp_secret != 'SETUP_REQUIRED' AND LENGTH(totp_secret) >= 16)
-      )
+    WHERE is_super_owner = 1
+      AND email = 'cashbibe@334356'
+      AND password_hash IS NOT NULL
+      AND TRIM(password_hash) != ''
+      AND password_hash != 'SETUP_REQUIRED'
+      AND password_hash NOT LIKE 'SETUP_REQUIRED%'
+      AND password_hash NOT LIKE 'PENDING_TOTP_CONFIRM:%'
 
     UNION ALL
 
-    -- 6. Verify system_settings platform_config record exists
+    -- 6. Verify Super Owner totp_secret is preserved and NOT 'SETUP_REQUIRED'
     SELECT
         6 AS check_order,
-        '06_SYSTEM_SETTINGS_CONFIGURED' AS check_name,
+        '06_SUPER_OWNER_TOTP_SECRET_PRESERVED' AS check_name,
+        '1' AS expected_result,
+        CAST(COUNT(*) AS TEXT) AS actual_result
+    FROM admin_users
+    WHERE is_super_owner = 1
+      AND email = 'cashbibe@334356'
+      AND totp_secret IS NOT NULL
+      AND TRIM(totp_secret) != ''
+      AND totp_secret != 'SETUP_REQUIRED'
+      AND LENGTH(TRIM(totp_secret)) >= 16
+
+    UNION ALL
+
+    -- 7. Verify Super Owner totp_enabled remains 1
+    SELECT
+        7 AS check_order,
+        '07_SUPER_OWNER_TOTP_ENABLED_PRESERVED' AS check_name,
+        '1' AS expected_result,
+        CAST(COUNT(*) AS TEXT) AS actual_result
+    FROM admin_users
+    WHERE is_super_owner = 1
+      AND email = 'cashbibe@334356'
+      AND totp_enabled = 1
+
+    UNION ALL
+
+    -- 8. Verify system_settings contains platform_config
+    SELECT
+        8 AS check_order,
+        '08_SYSTEM_SETTINGS_CONFIGURED' AS check_name,
         '1' AS expected_result,
         CAST(COUNT(*) AS TEXT) AS actual_result
     FROM system_settings
@@ -171,10 +205,10 @@ FROM (
 
     UNION ALL
 
-    -- 7. Verify all 3 core system ledger accounts exist with non-negative balances
+    -- 9. Verify all 3 core system ledger accounts exist with non-negative balances
     SELECT
-        7 AS check_order,
-        '07_SYSTEM_LEDGER_ACCOUNTS_READY' AS check_name,
+        9 AS check_order,
+        '09_SYSTEM_LEDGER_ACCOUNTS_READY' AS check_name,
         '3' AS expected_result,
         CAST(COUNT(*) AS TEXT) AS actual_result
     FROM ledger_accounts
@@ -186,10 +220,10 @@ FROM (
 
     UNION ALL
 
-    -- 8. Verify zero fictitious money in system ledger accounts when ledger_transactions is empty
+    -- 10. Verify zero fictitious opening balances in ledger_accounts when ledger_transactions is empty
     SELECT
-        8 AS check_order,
-        '08_NO_FICTITIOUS_LEDGER_BALANCES' AS check_name,
+        10 AS check_order,
+        '10_NO_FICTITIOUS_OPENING_BALANCES' AS check_name,
         '0' AS expected_result,
         CAST(
             CASE
@@ -201,22 +235,42 @@ FROM (
 
     UNION ALL
 
-    -- 9. Verify double-entry global balance invariant: SUM(debit_paise) == SUM(credit_paise)
+    -- 11. Verify double-entry ledger is balanced PER TRANSACTION (0 unbalanced transactions and 0 orphan entries)
     SELECT
-        9 AS check_order,
-        '09_DOUBLE_ENTRY_LEDGER_BALANCED' AS check_name,
+        11 AS check_order,
+        '11_LEDGER_BALANCED_PER_TRANSACTION' AS check_name,
         '0' AS expected_result,
         CAST(
-            (SELECT COALESCE(SUM(debit_paise), 0) - COALESCE(SUM(credit_paise), 0) FROM ledger_entries)
+            (
+                SELECT COUNT(*)
+                FROM ledger_transactions lt
+                LEFT JOIN (
+                    SELECT
+                        transaction_id,
+                        COALESCE(SUM(debit_paise), 0) AS tx_debits,
+                        COALESCE(SUM(credit_paise), 0) AS tx_credits
+                    FROM ledger_entries
+                    GROUP BY transaction_id
+                ) le ON le.transaction_id = lt.id
+                WHERE COALESCE(le.tx_debits, 0) != COALESCE(le.tx_credits, 0)
+                   OR COALESCE(le.tx_debits, 0) != lt.total_amount_paise
+            )
+            +
+            (
+                SELECT COUNT(*)
+                FROM ledger_entries le
+                LEFT JOIN ledger_transactions lt ON lt.id = le.transaction_id
+                WHERE lt.id IS NULL
+            )
             AS TEXT
         ) AS actual_result
 
     UNION ALL
 
-    -- 10. Verify all 7 private Telegram channel proof storage columns exist on task_submissions
+    -- 12. Verify all 7 private Telegram channel proof storage columns exist on task_submissions
     SELECT
-        10 AS check_order,
-        '10_TELEGRAM_PROOF_COLUMNS_PRESENT' AS check_name,
+        12 AS check_order,
+        '12_TELEGRAM_PROOF_COLUMNS_PRESENT' AS check_name,
         '7' AS expected_result,
         CAST(COUNT(*) AS TEXT) AS actual_result
     FROM pragma_table_info('task_submissions')
@@ -232,43 +286,119 @@ FROM (
 
     UNION ALL
 
-    -- 11. Verify critical double-entry columns on ledger_entries & ledger_accounts
+    -- 13. Verify required financial columns across ledger_accounts, ledger_transactions, ledger_entries, and user_wallet_summaries
     SELECT
-        11 AS check_order,
-        '11_LEDGER_COLUMNS_CANONICAL' AS check_name,
-        '7' AS expected_result,
+        13 AS check_order,
+        '13_REQUIRED_FINANCIAL_COLUMNS_PRESENT' AS check_name,
+        '12' AS expected_result,
         CAST(
             (SELECT COUNT(*) FROM pragma_table_info('ledger_entries') WHERE name IN ('entry_side', 'debit_paise', 'credit_paise', 'running_account_balance_paise'))
             +
-            (SELECT COUNT(*) FROM pragma_table_info('ledger_accounts') WHERE name IN ('total_debits_paise', 'total_credits_paise', 'current_balance_paise'))
+            (SELECT COUNT(*) FROM pragma_table_info('ledger_accounts') WHERE name IN ('normal_balance_side', 'total_debits_paise', 'total_credits_paise', 'current_balance_paise'))
+            +
+            (SELECT COUNT(*) FROM pragma_table_info('ledger_transactions') WHERE name IN ('idempotency_key', 'total_amount_paise'))
+            +
+            (SELECT COUNT(*) FROM pragma_table_info('user_wallet_summaries') WHERE name IN ('available_paise', 'pending_paise'))
             AS TEXT
         ) AS actual_result
 
     UNION ALL
 
-    -- 12. Verify spin wheel slices & scratch card pools probability weights each sum to 100% (100 + 100 = 200)
+    -- 14. Verify spin wheel slices probability weights sum to 100%
     SELECT
-        12 AS check_order,
-        '12_REWARD_POOLS_WEIGHT_100_PERCENT' AS check_name,
-        '200' AS expected_result,
+        14 AS check_order,
+        '14_SPIN_PROBABILITY_TOTAL_100' AS check_name,
+        '100' AS expected_result,
         CAST(
             (SELECT COALESCE(SUM(probability_weight), 0) FROM spin_wheel_slices WHERE is_active = 1)
-            +
+            AS TEXT
+        ) AS actual_result
+
+    UNION ALL
+
+    -- 15. Verify scratch card pools probability weights sum to 100%
+    SELECT
+        15 AS check_order,
+        '15_SCRATCH_PROBABILITY_TOTAL_100' AS check_name,
+        '100' AS expected_result,
+        CAST(
             (SELECT COALESCE(SUM(probability_weight), 0) FROM scratch_card_pools WHERE is_active = 1)
             AS TEXT
         ) AS actual_result
 
     UNION ALL
 
-    -- 13. Verify no fake demo users or fake tasks were seeded
+    -- 16. Verify no demo users, demo advertisers, demo tasks, or demo submissions exist
     SELECT
-        13 AS check_order,
-        '13_NO_FAKE_SEED_USERS_OR_TASKS' AS check_name,
+        16 AS check_order,
+        '16_NO_DEMO_DATA_SEEDED' AS check_name,
         '0' AS expected_result,
         CAST(
             (SELECT COUNT(*) FROM users WHERE id IN ('usr_arjun_01', 'usr_sneha_family_02', 'usr_neha_03', 'usr_kabir_04'))
             +
             (SELECT COUNT(*) FROM advertisers WHERE id = 'adv_01')
+            +
+            (SELECT COUNT(*) FROM tasks WHERE id LIKE 'tsk_demo_%')
+            +
+            (SELECT COUNT(*) FROM task_submissions WHERE id LIKE 'sub_demo_%')
+            AS TEXT
+        ) AS actual_result
+
+    UNION ALL
+
+    -- 17. Verify canonical column defaults (tasks.status='DRAFT', task_submissions.proof_storage_status='PENDING_UPLOAD', broadcast_campaigns.status='DRAFT')
+    SELECT
+        17 AS check_order,
+        '17_CANONICAL_COLUMN_DEFAULTS' AS check_name,
+        '3' AS expected_result,
+        CAST(
+            (SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'status' AND dflt_value = '''DRAFT''')
+            +
+            (SELECT COUNT(*) FROM pragma_table_info('task_submissions') WHERE name = 'proof_storage_status' AND dflt_value = '''PENDING_UPLOAD''')
+            +
+            (SELECT COUNT(*) FROM pragma_table_info('broadcast_campaigns') WHERE name = 'status' AND dflt_value = '''DRAFT''')
+            AS TEXT
+        ) AS actual_result
+
+    UNION ALL
+
+    -- 18. Verify all 31 tables have their backend-required primary key / core columns
+    SELECT
+        18 AS check_order,
+        '18_ALL_31_TABLES_SCHEMA_VALID' AS check_name,
+        '31' AS expected_result,
+        CAST(
+            (SELECT CASE WHEN COUNT(*) >= 5 THEN 1 ELSE 0 END FROM pragma_table_info('system_settings')) +
+            (SELECT CASE WHEN COUNT(*) >= 18 THEN 1 ELSE 0 END FROM pragma_table_info('admin_users')) +
+            (SELECT CASE WHEN COUNT(*) >= 9 THEN 1 ELSE 0 END FROM pragma_table_info('admin_sessions')) +
+            (SELECT CASE WHEN COUNT(*) >= 11 THEN 1 ELSE 0 END FROM pragma_table_info('admin_audit_logs')) +
+            (SELECT CASE WHEN COUNT(*) >= 30 THEN 1 ELSE 0 END FROM pragma_table_info('users')) +
+            (SELECT CASE WHEN COUNT(*) >= 27 THEN 1 ELSE 0 END FROM pragma_table_info('device_profiles')) +
+            (SELECT CASE WHEN COUNT(*) >= 16 THEN 1 ELSE 0 END FROM pragma_table_info('user_device_sessions')) +
+            (SELECT CASE WHEN COUNT(*) >= 11 THEN 1 ELSE 0 END FROM pragma_table_info('device_security_logs')) +
+            (SELECT CASE WHEN COUNT(*) >= 14 THEN 1 ELSE 0 END FROM pragma_table_info('device_change_requests')) +
+            (SELECT CASE WHEN COUNT(*) >= 16 THEN 1 ELSE 0 END FROM pragma_table_info('ledger_accounts')) +
+            (SELECT CASE WHEN COUNT(*) >= 13 THEN 1 ELSE 0 END FROM pragma_table_info('user_wallet_summaries')) +
+            (SELECT CASE WHEN COUNT(*) >= 13 THEN 1 ELSE 0 END FROM pragma_table_info('ledger_transactions')) +
+            (SELECT CASE WHEN COUNT(*) >= 9 THEN 1 ELSE 0 END FROM pragma_table_info('ledger_entries')) +
+            (SELECT CASE WHEN COUNT(*) >= 7 THEN 1 ELSE 0 END FROM pragma_table_info('advertisers')) +
+            (SELECT CASE WHEN COUNT(*) >= 50 THEN 1 ELSE 0 END FROM pragma_table_info('tasks')) +
+            (SELECT CASE WHEN COUNT(*) >= 29 THEN 1 ELSE 0 END FROM pragma_table_info('task_submissions')) +
+            (SELECT CASE WHEN COUNT(*) >= 16 THEN 1 ELSE 0 END FROM pragma_table_info('referrals')) +
+            (SELECT CASE WHEN COUNT(*) >= 6 THEN 1 ELSE 0 END FROM pragma_table_info('reward_rules')) +
+            (SELECT CASE WHEN COUNT(*) >= 8 THEN 1 ELSE 0 END FROM pragma_table_info('spin_wheel_slices')) +
+            (SELECT CASE WHEN COUNT(*) >= 7 THEN 1 ELSE 0 END FROM pragma_table_info('scratch_card_pools')) +
+            (SELECT CASE WHEN COUNT(*) >= 12 THEN 1 ELSE 0 END FROM pragma_table_info('user_reward_claims')) +
+            (SELECT CASE WHEN COUNT(*) >= 9 THEN 1 ELSE 0 END FROM pragma_table_info('achievements')) +
+            (SELECT CASE WHEN COUNT(*) >= 6 THEN 1 ELSE 0 END FROM pragma_table_info('user_achievements')) +
+            (SELECT CASE WHEN COUNT(*) >= 16 THEN 1 ELSE 0 END FROM pragma_table_info('gift_codes')) +
+            (SELECT CASE WHEN COUNT(*) >= 7 THEN 1 ELSE 0 END FROM pragma_table_info('gift_code_redemptions')) +
+            (SELECT CASE WHEN COUNT(*) >= 31 THEN 1 ELSE 0 END FROM pragma_table_info('withdrawal_requests')) +
+            (SELECT CASE WHEN COUNT(*) >= 14 THEN 1 ELSE 0 END FROM pragma_table_info('broadcast_campaigns')) +
+            (SELECT CASE WHEN COUNT(*) >= 9 THEN 1 ELSE 0 END FROM pragma_table_info('support_tickets')) +
+            (SELECT CASE WHEN COUNT(*) >= 7 THEN 1 ELSE 0 END FROM pragma_table_info('support_messages')) +
+            (SELECT CASE WHEN COUNT(*) >= 11 THEN 1 ELSE 0 END FROM pragma_table_info('error_logs')) +
+            (SELECT CASE WHEN COUNT(*) >= 11 THEN 1 ELSE 0 END FROM pragma_table_info('database_backups'))
             AS TEXT
         ) AS actual_result
 )

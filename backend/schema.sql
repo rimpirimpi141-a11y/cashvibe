@@ -1,12 +1,134 @@
 -- ============================================================================
--- CASHVIBE — CANONICAL PRODUCTION SCHEMA & BOOTSTRAP (D1 / SQLite)
--- Mirror of CASHVIBE_FINAL_PRODUCTION_DATABASE.sql (idempotent CREATE IF NOT EXISTS
--- for local runtime bootstrap, while CASHVIBE_FINAL_PRODUCTION_DATABASE.sql
--- performs the one-time clean D1 reset + creation).
+-- CASHVIBE — CANONICAL PRODUCTION DATABASE INITIALIZATION SCRIPT
+-- Target Platform : Cloudflare D1 (SQLite)
+-- Database Name   : cashvibe-db
+-- Database ID     : 0692fa7a-b07a-427f-abee-8e4425e559ed
+-- Binding Name    : D1_DB
+-- ============================================================================
+-- PURPOSE:
+--   Self-contained, idempotent production database completion & initialization
+--   script for CashVibe prior to live public launch.
+--
+-- SAFETY GUARANTEES:
+--   1. NEVER touches Cloudflare internal tables such as `_cf_KV`.
+--   2. NEVER drops `admin_users`, `admin_sessions`, `admin_audit_logs`, or
+--      `system_settings`. Preserves the existing Super Owner account
+--      (`cashbibe@334356` / Telegram ID `8670903515`), its existing working
+--      `password_hash`, its existing `totp_secret`, and `totp_enabled = 1`.
+--   3. Uses Cloudflare D1-compatible foreign key deferral
+--      (`PRAGMA defer_foreign_keys = ON;`) and strict topological ordering
+--      instead of `PRAGMA foreign_keys = OFF/ON`.
+--   4. Safely replaces incomplete development/test application tables (Tables
+--      5 to 31) with the complete canonical 31-table, 28-index, 8-trigger
+--      production schema.
+--   5. Initializes double-entry system ledger accounts at legitimate ZERO
+--      balances (0 paise) with ZERO fictitious money, ZERO demo users, ZERO
+--      demo tasks, ZERO demo submissions, and ZERO demo referrals.
 -- ============================================================================
 
-PRAGMA foreign_keys = ON;
+PRAGMA defer_foreign_keys = ON;
 
+-- ============================================================================
+-- PHASE 1: CLEANUP OF LEGACY INDEXES, TRIGGERS & INCOMPLETE TEST TABLES
+-- Note:
+--   - `_cf_KV` is strictly preserved and NEVER referenced or modified.
+--   - `system_settings`, `admin_users`, `admin_sessions`, and
+--     `admin_audit_logs` are strictly preserved so the configured Super Owner
+--     password hash, TOTP secret, TOTP enabled state, and audit logs remain
+--     100% intact.
+-- ============================================================================
+
+-- 1A. Drop existing triggers so all 8 canonical triggers can be recreated cleanly
+DROP TRIGGER IF EXISTS trg_immutable_admin_audit_delete;
+DROP TRIGGER IF EXISTS trg_immutable_admin_audit_update;
+DROP TRIGGER IF EXISTS trg_protect_super_owner_delete;
+DROP TRIGGER IF EXISTS trg_protect_super_owner_update;
+DROP TRIGGER IF EXISTS trg_immutable_ledger_tx_update;
+DROP TRIGGER IF EXISTS trg_immutable_ledger_tx_delete;
+DROP TRIGGER IF EXISTS trg_immutable_ledger_entries_update;
+DROP TRIGGER IF EXISTS trg_immutable_ledger_entries_delete;
+
+-- 1B. Drop existing indexes (including legacy `idx_admin_users_single_super_owner`)
+DROP INDEX IF EXISTS idx_admin_users_single_super_owner;
+DROP INDEX IF EXISTS idx_admin_singleton_super_owner;
+DROP INDEX IF EXISTS idx_admin_users_email;
+DROP INDEX IF EXISTS idx_admin_users_telegram_id;
+DROP INDEX IF EXISTS idx_admin_sessions_token;
+DROP INDEX IF EXISTS idx_admin_sessions_admin_id;
+DROP INDEX IF EXISTS idx_admin_audit_logs_admin_id;
+DROP INDEX IF EXISTS idx_users_telegram_id;
+DROP INDEX IF EXISTS idx_users_referral_code;
+DROP INDEX IF EXISTS idx_users_referred_by;
+DROP INDEX IF EXISTS idx_users_primary_device;
+DROP INDEX IF EXISTS idx_device_profiles_fingerprint;
+DROP INDEX IF EXISTS idx_device_profiles_owner;
+DROP INDEX IF EXISTS idx_user_device_sessions_user;
+DROP INDEX IF EXISTS idx_device_security_logs_device;
+DROP INDEX IF EXISTS idx_device_security_logs_user;
+DROP INDEX IF EXISTS idx_device_change_requests_user;
+DROP INDEX IF EXISTS idx_ledger_accounts_owner;
+DROP INDEX IF EXISTS idx_ledger_tx_idempotency;
+DROP INDEX IF EXISTS idx_ledger_tx_reference;
+DROP INDEX IF EXISTS idx_ledger_entries_tx_id;
+DROP INDEX IF EXISTS idx_ledger_entries_account_id;
+DROP INDEX IF EXISTS idx_tasks_status_category;
+DROP INDEX IF EXISTS idx_task_submissions_user_status;
+DROP INDEX IF EXISTS idx_task_submissions_task_status;
+DROP INDEX IF EXISTS idx_task_submissions_proof_hash;
+DROP INDEX IF EXISTS idx_referrals_referrer_status;
+DROP INDEX IF EXISTS idx_user_reward_claims_user_type;
+DROP INDEX IF EXISTS idx_withdrawals_user_status;
+
+-- 1C. Drop any temporary legacy backup tables from prior repair attempts
+DROP TABLE IF EXISTS _legacy_backup_admin_audit_logs;
+DROP TABLE IF EXISTS _legacy_backup_admin_sessions;
+DROP TABLE IF EXISTS _legacy_backup_admin_users;
+DROP TABLE IF EXISTS _legacy_backup_device_profiles;
+DROP TABLE IF EXISTS _legacy_backup_device_security_logs;
+DROP TABLE IF EXISTS _legacy_backup_system_settings;
+DROP TABLE IF EXISTS _legacy_backup_user_device_sessions;
+DROP TABLE IF EXISTS _legacy_backup_users;
+
+-- 1D. Drop non-admin application tables (Tables 31 down to 5) in strict child-before-parent order
+DROP TABLE IF EXISTS database_backups;
+DROP TABLE IF EXISTS error_logs;
+DROP TABLE IF EXISTS support_messages;
+DROP TABLE IF EXISTS support_tickets;
+DROP TABLE IF EXISTS broadcast_campaigns;
+DROP TABLE IF EXISTS withdrawal_requests;
+DROP TABLE IF EXISTS gift_code_redemptions;
+DROP TABLE IF EXISTS gift_codes;
+DROP TABLE IF EXISTS user_achievements;
+DROP TABLE IF EXISTS achievements;
+DROP TABLE IF EXISTS user_reward_claims;
+DROP TABLE IF EXISTS scratch_card_pools;
+DROP TABLE IF EXISTS spin_wheel_slices;
+DROP TABLE IF EXISTS reward_rules;
+DROP TABLE IF EXISTS referrals;
+DROP TABLE IF EXISTS task_submissions;
+DROP TABLE IF EXISTS tasks;
+DROP TABLE IF EXISTS advertisers;
+DROP TABLE IF EXISTS ledger_entries;
+DROP TABLE IF EXISTS ledger_transactions;
+DROP TABLE IF EXISTS user_wallet_summaries;
+DROP TABLE IF EXISTS ledger_accounts;
+DROP TABLE IF EXISTS device_change_requests;
+DROP TABLE IF EXISTS device_security_logs;
+DROP TABLE IF EXISTS user_device_sessions;
+
+-- Safely clear any circular foreign-key test rows between `device_profiles` and `users` before dropping them
+CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS device_profiles (device_id TEXT PRIMARY KEY);
+DELETE FROM device_profiles;
+DELETE FROM users;
+DROP TABLE IF EXISTS device_profiles;
+DROP TABLE IF EXISTS users;
+
+-- ============================================================================
+-- PHASE 2: CREATE CANONICAL CASHVIBE PRODUCTION TABLES (31 TABLES)
+-- ============================================================================
+
+-- 1. System Settings (Preserved if already present)
 CREATE TABLE IF NOT EXISTS system_settings (
     setting_key TEXT PRIMARY KEY,
     setting_value_json TEXT NOT NULL,
@@ -15,6 +137,7 @@ CREATE TABLE IF NOT EXISTS system_settings (
     updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
+-- 2. Admin Users & RBAC (Strictly Preserved — Never Dropped)
 CREATE TABLE IF NOT EXISTS admin_users (
     id TEXT PRIMARY KEY,
     email TEXT UNIQUE NOT NULL,
@@ -47,6 +170,7 @@ CREATE TABLE IF NOT EXISTS admin_users (
     updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
+-- 3. Admin Sessions (TOTP-Verified Session Tokens — Preserved)
 CREATE TABLE IF NOT EXISTS admin_sessions (
     session_id TEXT PRIMARY KEY,
     admin_id TEXT NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE,
@@ -59,6 +183,7 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
     created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
+-- 4. Immutable Admin Audit Logs (Preserved)
 CREATE TABLE IF NOT EXISTS admin_audit_logs (
     id TEXT PRIMARY KEY,
     admin_id TEXT NOT NULL REFERENCES admin_users(id),
@@ -73,7 +198,8 @@ CREATE TABLE IF NOT EXISTS admin_audit_logs (
     created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS users (
+-- 5. Users (Telegram Mini App & Bot Users)
+CREATE TABLE users (
     id TEXT PRIMARY KEY,
     telegram_id TEXT UNIQUE NOT NULL,
     username TEXT,
@@ -115,7 +241,8 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS device_profiles (
+-- 6. Device Profiles (Strict One-Account-Per-Device Registry)
+CREATE TABLE device_profiles (
     device_id TEXT PRIMARY KEY,
     device_token_hash TEXT,
     hardware_signature_hash TEXT,
@@ -150,7 +277,8 @@ CREATE TABLE IF NOT EXISTS device_profiles (
     last_seen_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS user_device_sessions (
+-- 7. User-Device Sessions & Risk Telemetry
+CREATE TABLE user_device_sessions (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     device_id TEXT NOT NULL REFERENCES device_profiles(device_id) ON DELETE CASCADE,
@@ -169,7 +297,8 @@ CREATE TABLE IF NOT EXISTS user_device_sessions (
     last_active_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS device_security_logs (
+-- 8. Device Security & Enforcement Audit Logs
+CREATE TABLE device_security_logs (
     id TEXT PRIMARY KEY,
     device_id TEXT NOT NULL,
     user_id TEXT,
@@ -183,7 +312,8 @@ CREATE TABLE IF NOT EXISTS device_security_logs (
     created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS device_change_requests (
+-- 9. Device Change Requests
+CREATE TABLE device_change_requests (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id),
     old_device_id TEXT,
@@ -200,7 +330,8 @@ CREATE TABLE IF NOT EXISTS device_change_requests (
     created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS ledger_accounts (
+-- 10. Double-Entry Ledger Chart of Accounts (Integer Paise)
+CREATE TABLE ledger_accounts (
     id TEXT PRIMARY KEY,
     account_code TEXT UNIQUE NOT NULL,
     user_id TEXT,
@@ -219,7 +350,8 @@ CREATE TABLE IF NOT EXISTS ledger_accounts (
     updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS user_wallet_summaries (
+-- 11. Materialized User Wallet Summaries (Synchronized Atomically with Ledger)
+CREATE TABLE user_wallet_summaries (
     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     available_account_id TEXT NOT NULL REFERENCES ledger_accounts(id),
     pending_account_id TEXT NOT NULL REFERENCES ledger_accounts(id),
@@ -235,7 +367,8 @@ CREATE TABLE IF NOT EXISTS user_wallet_summaries (
     updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS ledger_transactions (
+-- 12. Immutable Double-Entry Ledger Transactions (Journal Headers)
+CREATE TABLE ledger_transactions (
     id TEXT PRIMARY KEY,
     idempotency_key TEXT UNIQUE NOT NULL,
     transaction_type TEXT NOT NULL,
@@ -251,7 +384,8 @@ CREATE TABLE IF NOT EXISTS ledger_transactions (
     created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS ledger_entries (
+-- 13. Immutable Double-Entry Ledger Entries (Balanced Debit & Credit Lines)
+CREATE TABLE ledger_entries (
     id TEXT PRIMARY KEY,
     transaction_id TEXT NOT NULL REFERENCES ledger_transactions(id),
     account_id TEXT NOT NULL REFERENCES ledger_accounts(id),
@@ -267,7 +401,8 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
     )
 );
 
-CREATE TABLE IF NOT EXISTS advertisers (
+-- 14. Advertisers & Campaign Sponsors
+CREATE TABLE advertisers (
     id TEXT PRIMARY KEY,
     company_name TEXT NOT NULL,
     contact_email TEXT NOT NULL,
@@ -277,7 +412,8 @@ CREATE TABLE IF NOT EXISTS advertisers (
     created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS tasks (
+-- 15. Tasks & Campaigns (Canonical Default Status: DRAFT)
+CREATE TABLE tasks (
     id TEXT PRIMARY KEY,
     advertiser_id TEXT REFERENCES advertisers(id),
     title TEXT NOT NULL,
@@ -323,7 +459,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     scheduled_start_at INTEGER,
     starts_at TEXT,
     expires_at INTEGER,
-    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN (
+    status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN (
         'DRAFT',
         'SCHEDULED',
         'ACTIVE',
@@ -342,7 +478,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS task_submissions (
+-- 16. Task Submissions & Private Telegram Channel Proof Metadata
+-- Canonical Default proof_storage_status: PENDING_UPLOAD
+CREATE TABLE task_submissions (
     id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL REFERENCES tasks(id),
     user_id TEXT NOT NULL REFERENCES users(id),
@@ -369,7 +507,7 @@ CREATE TABLE IF NOT EXISTS task_submissions (
     telegram_message_id INTEGER,
     telegram_file_id TEXT,
     telegram_message_link TEXT,
-    proof_storage_status TEXT NOT NULL DEFAULT 'STORED' CHECK (proof_storage_status IN (
+    proof_storage_status TEXT NOT NULL DEFAULT 'PENDING_UPLOAD' CHECK (proof_storage_status IN (
         'PENDING_UPLOAD',
         'STORED',
         'FAILED_TELEGRAM_UPLOAD',
@@ -387,7 +525,8 @@ CREATE TABLE IF NOT EXISTS task_submissions (
     reviewed_at INTEGER
 );
 
-CREATE TABLE IF NOT EXISTS referrals (
+-- 17. Referrals (Anti-Abuse & Withdrawal Eligibility Tracking)
+CREATE TABLE referrals (
     id TEXT PRIMARY KEY,
     referrer_user_id TEXT NOT NULL REFERENCES users(id),
     referred_user_id TEXT UNIQUE NOT NULL REFERENCES users(id),
@@ -407,7 +546,8 @@ CREATE TABLE IF NOT EXISTS referrals (
     CHECK (referrer_user_id != referred_user_id)
 );
 
-CREATE TABLE IF NOT EXISTS reward_rules (
+-- 18. Reward Rules (Daily Check-In Ladder & Dynamic Engagement Config)
+CREATE TABLE reward_rules (
     rule_key TEXT PRIMARY KEY,
     rule_type TEXT NOT NULL CHECK (rule_type IN ('DAILY_CHECKIN_LADDER', 'SPIN_WHEEL_CONFIG', 'SCRATCH_CARD_CONFIG')),
     config_json TEXT NOT NULL,
@@ -416,7 +556,8 @@ CREATE TABLE IF NOT EXISTS reward_rules (
     updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS spin_wheel_slices (
+-- 19. Spin Wheel Slices (Probability Weights Sum to 100%)
+CREATE TABLE spin_wheel_slices (
     id TEXT PRIMARY KEY,
     label TEXT NOT NULL,
     reward_paise INTEGER NOT NULL CHECK (reward_paise >= 0),
@@ -427,7 +568,8 @@ CREATE TABLE IF NOT EXISTS spin_wheel_slices (
     sort_order INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE IF NOT EXISTS scratch_card_pools (
+-- 20. Scratch Card Pools (Probability Weights Sum to 100%)
+CREATE TABLE scratch_card_pools (
     id TEXT PRIMARY KEY,
     tier_name TEXT NOT NULL,
     min_reward_paise INTEGER NOT NULL CHECK (min_reward_paise >= 0),
@@ -437,7 +579,8 @@ CREATE TABLE IF NOT EXISTS scratch_card_pools (
     is_active INTEGER NOT NULL DEFAULT 1
 );
 
-CREATE TABLE IF NOT EXISTS user_reward_claims (
+-- 21. User Reward Claims (Daily Check-In, Spin Wheel, Scratch Card History)
+CREATE TABLE user_reward_claims (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id),
     reward_type TEXT NOT NULL CHECK (reward_type IN ('DAILY_CHECKIN', 'DAILY_SPIN', 'SPIN_WHEEL', 'SCRATCH_CARD')),
@@ -453,7 +596,8 @@ CREATE TABLE IF NOT EXISTS user_reward_claims (
     UNIQUE(user_id, reward_type, claim_day_key)
 );
 
-CREATE TABLE IF NOT EXISTS achievements (
+-- 22. Achievements Catalog
+CREATE TABLE achievements (
     id TEXT PRIMARY KEY,
     code TEXT UNIQUE NOT NULL,
     title TEXT NOT NULL,
@@ -465,7 +609,8 @@ CREATE TABLE IF NOT EXISTS achievements (
     is_active INTEGER NOT NULL DEFAULT 1
 );
 
-CREATE TABLE IF NOT EXISTS user_achievements (
+-- 23. User Achievements Progress & Claims
+CREATE TABLE user_achievements (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id),
     achievement_id TEXT NOT NULL REFERENCES achievements(id),
@@ -475,7 +620,8 @@ CREATE TABLE IF NOT EXISTS user_achievements (
     UNIQUE(user_id, achievement_id)
 );
 
-CREATE TABLE IF NOT EXISTS gift_codes (
+-- 24. Promotional Gift Codes
+CREATE TABLE gift_codes (
     id TEXT PRIMARY KEY,
     code TEXT UNIQUE NOT NULL,
     title TEXT NOT NULL,
@@ -494,7 +640,8 @@ CREATE TABLE IF NOT EXISTS gift_codes (
     created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS gift_code_redemptions (
+-- 25. Gift Code Redemptions
+CREATE TABLE gift_code_redemptions (
     id TEXT PRIMARY KEY,
     gift_code_id TEXT NOT NULL REFERENCES gift_codes(id),
     user_id TEXT NOT NULL REFERENCES users(id),
@@ -505,7 +652,8 @@ CREATE TABLE IF NOT EXISTS gift_code_redemptions (
     UNIQUE(gift_code_id, user_id)
 );
 
-CREATE TABLE IF NOT EXISTS withdrawal_requests (
+-- 26. Withdrawal Requests & Payout Lifecycle
+CREATE TABLE withdrawal_requests (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id),
     device_id TEXT NOT NULL REFERENCES device_profiles(device_id),
@@ -547,7 +695,8 @@ CREATE TABLE IF NOT EXISTS withdrawal_requests (
     processed_at INTEGER
 );
 
-CREATE TABLE IF NOT EXISTS broadcast_campaigns (
+-- 27. Broadcast Campaigns (Canonical Default Status: DRAFT)
+CREATE TABLE broadcast_campaigns (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     message_markdown TEXT NOT NULL,
@@ -557,14 +706,15 @@ CREATE TABLE IF NOT EXISTS broadcast_campaigns (
     total_recipients INTEGER NOT NULL DEFAULT 0,
     delivered_count INTEGER NOT NULL DEFAULT 0,
     failed_count INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (status IN ('DRAFT', 'QUEUED', 'SENDING', 'COMPLETED', 'CANCELLED')),
+    status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'QUEUED', 'SENDING', 'COMPLETED', 'CANCELLED')),
     created_by_admin_id TEXT NOT NULL REFERENCES admin_users(id),
     scheduled_at INTEGER,
     completed_at INTEGER,
     created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS support_tickets (
+-- 28. Support Tickets
+CREATE TABLE support_tickets (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id),
     category TEXT NOT NULL CHECK (category IN ('WITHDRAWAL_DELAY', 'TASK_PROOF_DISPUTE', 'REFERRAL_MISSING', 'ACCOUNT_APPEAL', 'OTHER')),
@@ -576,7 +726,8 @@ CREATE TABLE IF NOT EXISTS support_tickets (
     updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS support_messages (
+-- 29. Support Ticket Messages
+CREATE TABLE support_messages (
     id TEXT PRIMARY KEY,
     ticket_id TEXT NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
     sender_type TEXT NOT NULL CHECK (sender_type IN ('USER', 'ADMIN')),
@@ -586,7 +737,8 @@ CREATE TABLE IF NOT EXISTS support_messages (
     created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS error_logs (
+-- 30. System Error Logs
+CREATE TABLE error_logs (
     id TEXT PRIMARY KEY,
     service_surface TEXT NOT NULL DEFAULT 'API_WORKER',
     service_name TEXT NOT NULL DEFAULT 'WORKER_API',
@@ -600,7 +752,8 @@ CREATE TABLE IF NOT EXISTS error_logs (
     created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
-CREATE TABLE IF NOT EXISTS database_backups (
+-- 31. Database Backups Metadata
+CREATE TABLE database_backups (
     id TEXT PRIMARY KEY,
     r2_object_key TEXT UNIQUE NOT NULL,
     size_bytes INTEGER NOT NULL DEFAULT 0,
@@ -614,35 +767,49 @@ CREATE TABLE IF NOT EXISTS database_backups (
     created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
 );
 
+-- ============================================================================
+-- PHASE 3: CREATE PRODUCTION INDEXES (28 INDEXES)
+-- ============================================================================
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_singleton_super_owner ON admin_users(is_super_owner) WHERE is_super_owner = 1;
 CREATE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users(email);
 CREATE INDEX IF NOT EXISTS idx_admin_users_telegram_id ON admin_users(telegram_id);
 CREATE INDEX IF NOT EXISTS idx_admin_sessions_token ON admin_sessions(token_hash);
 CREATE INDEX IF NOT EXISTS idx_admin_sessions_admin_id ON admin_sessions(admin_id);
 CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_admin_id ON admin_audit_logs(admin_id, created_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_users_telegram_id ON users(telegram_id);
 CREATE INDEX IF NOT EXISTS idx_users_referral_code ON users(referral_code);
 CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users(referred_by_user_id);
 CREATE INDEX IF NOT EXISTS idx_users_primary_device ON users(primary_device_id);
+
 CREATE INDEX IF NOT EXISTS idx_device_profiles_fingerprint ON device_profiles(hardware_signature_hash);
 CREATE INDEX IF NOT EXISTS idx_device_profiles_owner ON device_profiles(primary_owner_user_id);
 CREATE INDEX IF NOT EXISTS idx_user_device_sessions_user ON user_device_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_device_security_logs_device ON device_security_logs(device_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_device_security_logs_user ON device_security_logs(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_device_change_requests_user ON device_change_requests(user_id, status);
+
 CREATE INDEX IF NOT EXISTS idx_ledger_accounts_owner ON ledger_accounts(user_id, account_category);
 CREATE INDEX IF NOT EXISTS idx_ledger_tx_idempotency ON ledger_transactions(idempotency_key);
 CREATE INDEX IF NOT EXISTS idx_ledger_tx_reference ON ledger_transactions(reference_type, reference_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_entries_tx_id ON ledger_entries(transaction_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_entries_account_id ON ledger_entries(account_id, created_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status_category ON tasks(status, category, sort_priority);
 CREATE INDEX IF NOT EXISTS idx_task_submissions_user_status ON task_submissions(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_task_submissions_task_status ON task_submissions(task_id, status);
 CREATE INDEX IF NOT EXISTS idx_task_submissions_proof_hash ON task_submissions(proof_file_hash);
+
 CREATE INDEX IF NOT EXISTS idx_referrals_referrer_status ON referrals(referrer_user_id, funnel_status);
 CREATE INDEX IF NOT EXISTS idx_user_reward_claims_user_type ON user_reward_claims(user_id, reward_type, claim_day_key);
 CREATE INDEX IF NOT EXISTS idx_withdrawals_user_status ON withdrawal_requests(user_id, status);
 
+-- ============================================================================
+-- PHASE 4: CREATE SECURITY & IMMUTABILITY TRIGGERS (8 TRIGGERS)
+-- ============================================================================
+
+-- 1. Prevent deletion of the permanent Super Owner
 CREATE TRIGGER IF NOT EXISTS trg_protect_super_owner_delete
 BEFORE DELETE ON admin_users
 WHEN OLD.is_super_owner = 1
@@ -650,6 +817,7 @@ BEGIN
     SELECT RAISE(ABORT, 'SECURITY_VIOLATION: The Super Owner account cannot be deleted.');
 END;
 
+-- 2. Prevent demotion, suspension, or role alteration of the permanent Super Owner
 CREATE TRIGGER IF NOT EXISTS trg_protect_super_owner_update
 BEFORE UPDATE ON admin_users
 WHEN OLD.is_super_owner = 1 AND (
@@ -661,43 +829,54 @@ BEGIN
     SELECT RAISE(ABORT, 'SECURITY_VIOLATION: The Super Owner role and active status are permanent and cannot be downgraded.');
 END;
 
+-- 3. Immutable Admin Audit Logs (No UPDATE)
 CREATE TRIGGER IF NOT EXISTS trg_immutable_admin_audit_update
 BEFORE UPDATE ON admin_audit_logs
 BEGIN
     SELECT RAISE(ABORT, 'COMPLIANCE_VIOLATION: Admin audit logs are append-only and cannot be modified.');
 END;
 
+-- 4. Immutable Admin Audit Logs (No DELETE)
 CREATE TRIGGER IF NOT EXISTS trg_immutable_admin_audit_delete
 BEFORE DELETE ON admin_audit_logs
 BEGIN
     SELECT RAISE(ABORT, 'COMPLIANCE_VIOLATION: Admin audit logs are append-only and cannot be deleted.');
 END;
 
+-- 5. Immutable Double-Entry Ledger Transactions (No UPDATE)
 CREATE TRIGGER IF NOT EXISTS trg_immutable_ledger_tx_update
 BEFORE UPDATE ON ledger_transactions
 BEGIN
     SELECT RAISE(ABORT, 'LEDGER_IMMUTABILITY_VIOLATION: Ledger transactions cannot be modified. Post a reversing journal entry instead.');
 END;
 
+-- 6. Immutable Double-Entry Ledger Transactions (No DELETE)
 CREATE TRIGGER IF NOT EXISTS trg_immutable_ledger_tx_delete
 BEFORE DELETE ON ledger_transactions
 BEGIN
     SELECT RAISE(ABORT, 'LEDGER_IMMUTABILITY_VIOLATION: Ledger transactions cannot be deleted.');
 END;
 
+-- 7. Immutable Double-Entry Ledger Entries (No UPDATE)
 CREATE TRIGGER IF NOT EXISTS trg_immutable_ledger_entries_update
 BEFORE UPDATE ON ledger_entries
 BEGIN
     SELECT RAISE(ABORT, 'LEDGER_IMMUTABILITY_VIOLATION: Ledger entries cannot be modified.');
 END;
 
+-- 8. Immutable Double-Entry Ledger Entries (No DELETE)
 CREATE TRIGGER IF NOT EXISTS trg_immutable_ledger_entries_delete
 BEFORE DELETE ON ledger_entries
 BEGIN
     SELECT RAISE(ABORT, 'LEDGER_IMMUTABILITY_VIOLATION: Ledger entries cannot be deleted.');
 END;
 
-INSERT OR IGNORE INTO system_settings (setting_key, setting_value_json, description, updated_by_admin_id)
+-- ============================================================================
+-- PHASE 5: PRODUCTION BOOTSTRAP DATA (ZERO FICTITIOUS BALANCES, ZERO FAKE USERS)
+-- ============================================================================
+
+-- 5.1 Official Platform Configuration & Withdrawal Rules (Idempotent Upsert)
+INSERT OR REPLACE INTO system_settings (setting_key, setting_value_json, description, updated_by_admin_id)
 VALUES (
     'platform_config',
     '{"minWithdrawalPaise":5000,"withdrawalFeePaise":0,"referralRewardPaise":500,"referredWelcomeBonusPaise":250,"maxReferralsPerUser":50,"minReferralsForWithdrawal":2,"requireChannelVerifyForReferral":true,"requireDeviceVerifyForReferral":true,"requireFirstTaskForReferral":true,"checkinEnabled":true,"defaultDailyCheckinPaise":100,"spinEnabled":true,"spinWheelEnabled":true,"dailySpinLimit":2,"weeklySpinLimit":10,"scratchEnabled":true,"scratchCardEnabled":true,"dailyScratchLimit":2,"weeklyScratchLimit":10,"weeklyLimitsEnabled":true,"botUsername":"CashVibeofficialbot","botUrl":"https://t.me/CashVibeofficialbot","officialBotUsername":"@CashVibeofficialbot","officialBotLink":"https://t.me/CashVibeofficialbot","mandatoryUpdatesChannel":"@cashvibeUpdates","updatesChannelUrl":"https://t.me/cashvibeUpdates","officialChannelUsername":"@cashvibeUpdates","officialChannelLink":"https://t.me/cashvibeUpdates","mandatoryDiscussionGroup":"@Cashvibehelp","supportGroupUrl":"https://t.me/Cashvibehelp","discussionGroupUrl":"https://t.me/Cashvibehelp","officialSupportUsername":"@Cashvibehelp","officialSupportLink":"https://t.me/Cashvibehelp","privateProofChannelInviteLink":"https://t.me/+X8UMeAAey_xjOTll"}',
@@ -705,40 +884,62 @@ VALUES (
     'admin_super_owner'
 );
 
-INSERT OR IGNORE INTO admin_users (
-    id, email, username, telegram_id, password_hash, totp_secret, totp_enabled,
-    role_name, is_super_owner, permissions_json, status
-) VALUES (
-    'admin_super_owner',
-    'cashbibe@334356',
-    'cashbibe@334356',
-    '8670903515',
-    'SETUP_REQUIRED',
-    'SETUP_REQUIRED',
-    0,
-    'SUPER_OWNER',
-    1,
-    '{"users.view":true,"users.manage":true,"users.wallet_adjust":true,"tasks.manage":true,"submissions.review":true,"withdrawals.process":true,"rewards.configure":true,"giftcodes.manage":true,"broadcast.send":true,"system.configure":true,"admins.manage":true}',
-    'ACTIVE'
-);
+-- 5.2 Permanent Super Owner Non-Credential Metadata Synchronization
+-- STRICT AUTHENTICATION SAFETY:
+--   - NEVER touches `password_hash`, `totp_secret`, or `totp_enabled`.
+--   - NEVER overwrites an existing Super Owner account with SETUP_REQUIRED.
+--   - Only ensures canonical identity metadata (`cashbibe@334356`, Telegram ID `8670903515`,
+--     `SUPER_OWNER`, `is_super_owner = 1`, `ACTIVE`, and full RBAC permissions).
+UPDATE admin_users
+SET email = 'cashbibe@334356',
+    username = 'cashbibe@334356',
+    telegram_id = '8670903515',
+    role_name = 'SUPER_OWNER',
+    is_super_owner = 1,
+    status = 'ACTIVE',
+    permissions_json = '{"users.view":true,"users.manage":true,"users.wallet_adjust":true,"tasks.manage":true,"submissions.review":true,"withdrawals.process":true,"rewards.configure":true,"giftcodes.manage":true,"broadcast.send":true,"system.configure":true,"admins.manage":true}'
+WHERE is_super_owner = 1
+   OR id = 'admin_super_owner'
+   OR email = 'cashbibe@334356'
+   OR telegram_id = '8670903515';
 
+-- Remove any legacy demo non-Super-Owner admin records if present
+DELETE FROM admin_users
+WHERE is_super_owner = 0
+  AND email IN ('ops_admin@cashvibe.in', 'finance@cashvibe.in', 'moderator@cashvibe.in');
+
+-- 5.3 Double-Entry System Chart of Accounts (Initialized at Legitimate ZERO Balance — 0 Paise)
 INSERT OR IGNORE INTO ledger_accounts (
-    id, account_code, user_id, account_category, account_type, owner_type, owner_id, currency,
-    normal_balance_side, total_debits_paise, total_credits_paise, current_balance_paise, version, status
+    id,
+    account_code,
+    user_id,
+    account_category,
+    account_type,
+    owner_type,
+    owner_id,
+    currency,
+    normal_balance_side,
+    total_debits_paise,
+    total_credits_paise,
+    current_balance_paise,
+    version,
+    status
 ) VALUES
     ('sys_acct_treasury', 'SYS:TREASURY:INR', NULL, 'SYSTEM_TREASURY_ASSET', 'PLATFORM_TREASURY', 'SYSTEM', 'CASHVIBE_CORE', 'INR', 'CREDIT', 0, 0, 0, 1, 'ACTIVE'),
     ('sys_acct_reward_expense', 'SYS:REWARD_EXPENSE:INR', NULL, 'SYSTEM_REWARD_EXPENSE', 'PLATFORM_REWARD_EXPENSE', 'SYSTEM', 'CASHVIBE_CORE', 'INR', 'DEBIT', 0, 0, 0, 1, 'ACTIVE'),
     ('sys_acct_fee_revenue', 'SYS:FEE_REVENUE:INR', NULL, 'SYSTEM_FEE_REVENUE', 'PLATFORM_FEE_REVENUE', 'SYSTEM', 'CASHVIBE_CORE', 'INR', 'CREDIT', 0, 0, 0, 1, 'ACTIVE');
 
+-- 5.4 Daily Check-In 7-Day Reward Ladder
 INSERT OR IGNORE INTO reward_rules (rule_key, rule_type, config_json, is_active, updated_by_admin_id)
 VALUES (
     'daily_checkin_ladder',
     'DAILY_CHECKIN_LADDER',
     '{"days":[{"day":1,"rewardPaise":100,"paise":100,"label":"₹1.00"},{"day":2,"rewardPaise":150,"paise":150,"label":"₹1.50"},{"day":3,"rewardPaise":200,"paise":200,"label":"₹2.00"},{"day":4,"rewardPaise":250,"paise":250,"label":"₹2.50"},{"day":5,"rewardPaise":300,"paise":300,"label":"₹3.00"},{"day":6,"rewardPaise":400,"paise":400,"label":"₹4.00"},{"day":7,"rewardPaise":1000,"paise":1000,"label":"₹10.00"}]}',
     1,
-    'admin_super_owner'
+    (SELECT id FROM admin_users WHERE is_super_owner = 1 LIMIT 1)
 );
 
+-- 5.5 Spin Wheel Slices (Probability Weights Sum to 100%)
 INSERT OR IGNORE INTO spin_wheel_slices (id, label, reward_paise, probability_weight, color_hex, is_jackpot, is_active, sort_order)
 VALUES
     ('spin_01', '₹0.50', 50, 40, '#8B5CF6', 0, 1, 1),
@@ -748,12 +949,14 @@ VALUES
     ('spin_05', '₹10.00', 1000, 4, '#3B82F6', 0, 1, 5),
     ('spin_06', '₹25 Jackpot', 2500, 1, '#EF4444', 1, 1, 6);
 
+-- 5.6 Scratch Card Pools (Probability Weights Sum to 100%)
 INSERT OR IGNORE INTO scratch_card_pools (id, tier_name, min_reward_paise, max_reward_paise, probability_weight, daily_limit_per_user, is_active)
 VALUES
     ('scratch_bronze', 'Spark Scratch', 50, 200, 75, 1, 1),
     ('scratch_silver', 'Vibe Gold Scratch', 200, 600, 20, 1, 1),
     ('scratch_gold', 'Royal Diamond Scratch', 600, 1500, 5, 1, 1);
 
+-- 5.7 Achievements & Milestone Catalog
 INSERT OR IGNORE INTO achievements (id, code, title, description, badge_icon, milestone_type, target_value, reward_paise, is_active)
 VALUES
     ('ach_first_task', 'FIRST_VIBE', 'First Vibe Earner', 'Complete your first verified task', 'Zap', 'TASKS_COMPLETED', 1, 200, 1),
