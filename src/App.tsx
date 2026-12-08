@@ -20,7 +20,12 @@ import { MiniAppView, MiniAppTab } from './components/MiniAppView';
 import { TelegramBotSimulator } from './components/TelegramBotSimulator';
 import { AdminControlPanel } from './components/AdminControlPanel';
 import { formatPaise } from './utils/format';
-import { apiFetch, getTelegramInitData } from './utils/api';
+import {
+  apiFetch,
+  getTelegramInitData,
+  getMiniAppSessionToken,
+  setMiniAppSessionToken,
+} from './utils/api';
 
 type SurfaceMode = 'MINI_APP' | 'BROWSER_GATE' | 'BOT_SIMULATOR' | 'ADMIN_PANEL';
 
@@ -69,10 +74,15 @@ export default function App() {
   const loadBootstrapAndState = useCallback(async () => {
     try {
       const telegramInitData = getTelegramInitData();
+      const sessionToken = getMiniAppSessionToken();
       const headers: Record<string, string> = {};
       if (telegramInitData) {
         headers['x-telegram-init-data'] = telegramInitData;
-      } else if (devUserId) {
+      }
+      if (sessionToken) {
+        headers['x-cashvibe-session-token'] = sessionToken;
+      }
+      if (!telegramInitData && !sessionToken && devUserId) {
         headers['x-cashvibe-dev-user-id'] = devUserId;
       }
 
@@ -81,11 +91,21 @@ export default function App() {
         apiFetch('/api/v1/app/state', { headers }),
       ]);
       const bootJson = await bootRes.json();
+      const stateJson = await stateRes.json();
+
+      if (stateJson.ok) {
+        if (stateJson.sessionToken) {
+          setMiniAppSessionToken(stateJson.sessionToken);
+        }
+        setAppState(stateJson);
+      }
+
       if (bootJson.ok) {
         setBootstrapData(bootJson.platform);
         if (
           bootJson.platform?.devPreviewAllowed &&
           !telegramInitData &&
+          !sessionToken &&
           !devUserId &&
           Array.isArray(bootJson.platform?.devSimulatedUsers) &&
           bootJson.platform.devSimulatedUsers.length > 0
@@ -96,14 +116,13 @@ export default function App() {
         if (
           !bootJson.platform?.devPreviewAllowed &&
           !telegramInitData &&
+          !sessionToken &&
+          !stateJson.ok &&
           !window.location.pathname.startsWith('/admin')
         ) {
           setSurface('BROWSER_GATE');
         }
       }
-
-      const stateJson = await stateRes.json();
-      if (stateJson.ok) setAppState(stateJson);
     } catch (err) {
       console.error('Failed to load CashVibe state:', err);
     }

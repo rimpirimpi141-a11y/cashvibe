@@ -254,3 +254,39 @@ export function postDoubleEntryTransaction(db, params) {
 
   return executeAtomicPosting();
 }
+
+export function formatPaiseToRupees(paise) {
+  const num = Number(paise || 0);
+  const sign = num < 0 ? '-' : '';
+  const abs = Math.abs(num);
+  const rupees = Math.floor(abs / 100);
+  const rem = abs % 100;
+  return rem === 0 ? `${sign}₹${rupees.toLocaleString('en-IN')}` : `${sign}₹${(abs / 100).toFixed(2)}`;
+}
+
+export function getPlatformConfig(db) {
+  const row = db.prepare("SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_config'").get();
+  let parsed = {};
+  try {
+    parsed = row ? JSON.parse(row.setting_value_json) : {};
+  } catch {
+    parsed = {};
+  }
+  const botUrl = parsed.officialBotUrl || parsed.botUrl || 'https://t.me/CashVibeofficialbot';
+  const updatesUrl = parsed.updateChannelUrl || parsed.updatesChannelUrl || 'https://t.me/cashvibeUpdates';
+  const supportUrl = parsed.supportGroupUrl || parsed.discussionGroupUrl || 'https://t.me/Cashvibehelp';
+  return {
+    ...parsed,
+    botUsername: parsed.botUsername || 'CashVibeofficialbot',
+    botUrl,
+    officialBotUrl: botUrl,
+    mandatoryUpdatesChannel: parsed.mandatoryUpdatesChannel || '@cashvibeUpdates',
+    updatesChannelUrl: updatesUrl,
+    updateChannelUrl: updatesUrl,
+    mandatoryDiscussionGroup: parsed.mandatoryDiscussionGroup || '@Cashvibehelp',
+    supportGroupUrl: supportUrl,
+    discussionGroupUrl: supportUrl,
+    minReferralsForWithdrawal: Math.max(2, Math.trunc(Number(parsed.minReferralsForWithdrawal ?? 2))),
+  };
+}
+

@@ -12,6 +12,7 @@ ALLOW_DEV_PREVIEW = "false"
 SUPER_ADMIN_ID = "8670903515"
 ADMIN_LOGIN_ID = "cashbibe@334356"
 TELEGRAM_BOT_USERNAME = "CashVibeofficialbot"
+MINI_APP_DIRECT_LINK = "https://t.me/CashVibeofficialbot/CASHVIBE"
 MANDATORY_UPDATES_CHANNEL_ID = "@cashvibeUpdates"
 MANDATORY_DISCUSSION_GROUP_ID = "@Cashvibehelp"
 # Set secrets via Wrangler CLI:

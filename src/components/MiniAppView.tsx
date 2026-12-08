@@ -37,7 +37,12 @@ import {
   TASK_CATEGORY_META,
   SafeIllustratedImage,
 } from '../utils/format';
-import { apiFetch } from '../utils/api';
+import {
+  apiFetch,
+  getTelegramInitData,
+  getMiniAppSessionToken,
+  getClientDeviceFingerprintPayload,
+} from '../utils/api';
 
 export type MiniAppTab = 'home' | 'tasks' | 'refer' | 'wallet' | 'profile';
 export type HistoryTabKey =
@@ -88,6 +93,8 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
   const [proofImageMime, setProofImageMime] = useState<string>('');
   const [proofImageSize, setProofImageSize] = useState<number>(0);
   const [submittingTask, setSubmittingTask] = useState(false);
+  const [verifyingDeviceLoading, setVerifyingDeviceLoading] = useState(false);
+  const [verifyingChannelsLoading, setVerifyingChannelsLoading] = useState(false);
 
   // Spin Wheel State
   const [spinModalOpen, setSpinModalOpen] = useState(false);
@@ -132,12 +139,14 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
 
   const [copiedRef, setCopiedRef] = useState(false);
 
-  const telegramInitData = (window as any)?.Telegram?.WebApp?.initData || '';
+  const telegramInitData = getTelegramInitData();
+  const sessionToken = getMiniAppSessionToken();
+  const clientDeviceProfile = getClientDeviceFingerprintPayload();
   const apiHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
-    ...(telegramInitData
-      ? { 'x-telegram-init-data': telegramInitData }
-      : devUserId
+    ...(telegramInitData ? { 'x-telegram-init-data': telegramInitData } : {}),
+    ...(sessionToken ? { 'x-cashvibe-session-token': sessionToken } : {}),
+    ...(!telegramInitData && !sessionToken && devUserId
       ? { 'x-cashvibe-dev-user-id': devUserId }
       : {}),
   };
@@ -168,37 +177,70 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
 
   // Handlers
   const handleVerifyChannels = async () => {
-    const res = await apiFetch('/api/v1/auth/verify-force-join', { method: 'POST', headers: apiHeaders });
-    const data = await res.json();
-    if (data.ok) {
-      showToast(data.message, 'success');
-      await onRefresh();
-    } else {
-      showToast(data.error?.message || 'Channel membership verification failed', 'error');
+    setVerifyingChannelsLoading(true);
+    try {
+      const res = await apiFetch('/api/v1/auth/verify-force-join', { method: 'POST', headers: apiHeaders });
+      const data = await res.json();
+      if (data.ok) {
+        showToast(data.message, 'success');
+        await onRefresh();
+      } else {
+        showToast(data.error?.message || 'Channel membership verification failed', 'error');
+      }
+    } finally {
+      setVerifyingChannelsLoading(false);
     }
   };
 
   const handleVerifyDevice = async () => {
-    const res = await apiFetch('/api/v1/device/verify', {
-      method: 'POST',
-      headers: apiHeaders,
-      body: JSON.stringify({
-        deviceId: user?.primary_device_id || `dev_${user?.id || 'primary'}`,
-        deviceToken: `tok_${user?.primary_device_id || user?.id || 'primary'}`,
-        hardwareSignature: 'hw_sig_pixel8_adreno740',
-        platformOs: navigator.platform || 'Android 15 (Telegram WebView)',
-        screenGeometry: `${window.screen.width}x${window.screen.height}@${window.devicePixelRatio || 2}x`,
-      }),
-    });
-    const data = await res.json();
-    if (data.ok) {
-      showToast(
-        data.deviceVerification.message,
-        data.deviceVerification.status === 'RESTRICTED_DUPLICATE' ? 'error' : 'success'
-      );
-      await onRefresh();
-    } else {
-      showToast(data.error?.message || 'Device verification failed', 'error');
+    setVerifyingDeviceLoading(true);
+    try {
+      const fp = getClientDeviceFingerprintPayload();
+      const res = await apiFetch('/api/v1/device/verify', {
+        method: 'POST',
+        headers: apiHeaders,
+        body: JSON.stringify({
+          deviceId: user?.primary_device_id || `dev_${fp.deviceToken.replace(/^dtok_/, '')}`,
+          deviceToken: fp.deviceToken,
+          hardwareSignature: fp.hardwareSignature,
+          platformOs: fp.platformOs,
+          screenGeometry: fp.screenGeometry,
+          webglRenderer: fp.webglRenderer,
+          timezone: fp.timezone,
+        }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        showToast(
+          data.deviceVerification.message,
+          data.deviceVerification.status === 'RESTRICTED_DUPLICATE' ? 'error' : 'success'
+        );
+        await onRefresh();
+      } else {
+        showToast(data.error?.message || 'Device verification failed', 'error');
+      }
+    } finally {
+      setVerifyingDeviceLoading(false);
+    }
+  };
+
+  const handleOpenAndStartTask = async (task: any) => {
+    setSelectedTask(task);
+    setShowTutorialPlayer(false);
+    setWatchCountdown(null);
+    if (!task?.my_submission) {
+      try {
+        const res = await apiFetch(`/api/v1/tasks/${task.id}/start`, {
+          method: 'POST',
+          headers: apiHeaders,
+        });
+        const data = await res.json();
+        if (!data.ok && data.error?.message) {
+          showToast(data.error.message, 'error');
+        }
+      } catch {
+        // Non-blocking background start tracking
+      }
     }
   };
 
@@ -589,11 +631,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     return (
       <div
         key={task.id}
-        onClick={() => {
-          setSelectedTask(task);
-          setShowTutorialPlayer(false);
-          setWatchCountdown(null);
-        }}
+        onClick={() => handleOpenAndStartTask(task)}
         className={`p-3 rounded-2xl border transition-all hover:shadow-sm active:scale-[0.99] flex items-center justify-between gap-3 cursor-pointer ${meta.cardTint}`}
       >
         {/* Left: Compact 40x40px Thumbnail / Category Icon */}
@@ -665,77 +703,290 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     );
   };
 
-  return (
-    <div className="pb-20 max-w-4xl mx-auto px-3 sm:px-4 pt-3">
-      {/* STRICT 1-ACCOUNT-PER-REGISTERED-DEVICE RESTRICTION ALERT BANNER */}
-      {isRestrictedDuplicate && (
-        <div className="mb-3.5 p-3.5 rounded-2xl bg-gradient-to-r from-rose-600 via-red-600 to-orange-600 text-white shadow-md space-y-2">
-          <div className="flex items-start justify-between gap-2">
-            <div className="font-display font-bold text-xs sm:text-sm flex items-center gap-1.5">
-              <ShieldAlert className="w-4 h-4 shrink-0" />
-              Strict One-Account-Per-Device Policy Hold
-            </div>
-            <span className="text-[10px] font-mono bg-white/20 px-2 py-0.5 rounded-md shrink-0">
-              Balance Safe: {formatPaise(wallet?.available_paise)}
-            </span>
-          </div>
-          <p className="text-[11px] text-rose-50 leading-relaxed">
-            {user?.restriction_reason ||
-              'This device already has an active registered CashVibe account. Under our strict 1-account-per-device policy, duplicate accounts on the same device cannot claim rewards, spins, check-ins, or referrals. Your existing wallet balance and transaction records remain safely preserved.'}
+  // If appState has not loaded yet, render a clean synchronization card
+  if (!user) {
+    return (
+      <div className="min-h-[80vh] max-w-lg mx-auto px-4 py-10 flex flex-col items-center justify-center text-center space-y-4">
+        <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center shadow-lg">
+          <Smartphone className="w-7 h-7 animate-pulse" />
+        </div>
+        <div className="space-y-1">
+          <h2 className="font-display font-extrabold text-lg text-slate-900 dark:text-white">
+            Connecting to CashVibe Edge Session...
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm">
+            Verifying your Telegram Mini App session and synchronizing your real-time D1 wallet ledger.
           </p>
-          <div className="flex flex-wrap items-center gap-2 pt-0.5">
-            <button
-              onClick={() => onSelectTab('profile')}
-              className="px-3 py-1.5 rounded-xl bg-white text-rose-800 font-bold text-[11px] shadow-xs cursor-pointer"
-            >
-              Request Phone Replacement Transfer
-            </button>
-            <a
-              href={supportGroupUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="px-3 py-1.5 rounded-xl bg-black/25 text-white font-semibold text-[11px] flex items-center gap-1"
-            >
-              <MessageCircle className="w-3 h-3" />
-              Contact Support Group
-            </a>
+        </div>
+        <button
+          onClick={() => onRefresh()}
+          className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-bold text-xs shadow-sm cursor-pointer"
+        >
+          Refresh Session
+        </button>
+      </div>
+    );
+  }
+
+  const isCommunityVerified = Boolean(user.discussion_group_verified && user.updates_channel_verified);
+  const isDeviceBoundAndVerified = Boolean(user.device_verified) && !isRestrictedDuplicate;
+
+  // ============================================================================
+  // STRICT MANDATORY DEVICE VERIFICATION & COMMUNITY SECURITY GATE (HARD BLOCK)
+  // Users cannot access earning tabs, tasks, spin, scratch, or withdrawals until verified
+  // ============================================================================
+  if (!isCommunityVerified || !isDeviceBoundAndVerified) {
+    return (
+      <div className="min-h-[88vh] max-w-xl mx-auto px-3.5 sm:px-5 py-5 flex flex-col justify-center space-y-4">
+        {/* Top User & Synced Wallet Header */}
+        <div className="p-4 rounded-2xl bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white shadow-lg flex items-center justify-between gap-3">
+          <div>
+            <div className="text-[11px] font-semibold text-emerald-300 uppercase tracking-wider">
+              CashVibe Security Gate · {user.first_name}
+            </div>
+            <div className="font-display font-extrabold text-base sm:text-lg">
+              {isRestrictedDuplicate
+                ? 'Device Security Restriction Active'
+                : 'Device & Community Verification Required'}
+            </div>
+          </div>
+          <div className="text-right shrink-0 bg-white/10 px-3 py-1.5 rounded-xl border border-white/15">
+            <div className="text-[10px] text-slate-300">Synced Wallet Balance</div>
+            <div className="font-mono font-extrabold text-sm sm:text-base text-emerald-400 tabular-nums">
+              {formatPaise(wallet?.available_paise)}
+            </div>
           </div>
         </div>
-      )}
 
-      {/* Mandatory 2-Channel Force-Join or Device Security Banner if Unverified */}
-      {!isRestrictedDuplicate &&
-        (!user?.discussion_group_verified || !user?.updates_channel_verified || !user?.device_verified) && (
-          <div className="mb-3.5 p-3 rounded-2xl bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 text-white shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5">
-            <div className="space-y-0.5">
-              <div className="font-display font-bold text-xs flex items-center gap-1.5">
-                <ShieldCheck className="w-4 h-4" />
-                Complete Verification to Unlock All Tasks & Instant Withdrawals
+        {/* CASE A: RESTRICTED DUPLICATE ACCOUNT ON AN ALREADY-REGISTERED DEVICE */}
+        {isRestrictedDuplicate ? (
+          <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border-2 border-rose-500/70 shadow-lg space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-rose-100 dark:bg-rose-950/70 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <ShieldAlert className="w-6 h-6" />
               </div>
-              <p className="text-[11px] text-amber-50">
-                Join our Support Group & Update Channel and verify your primary device.
+              <div className="space-y-1">
+                <span className="inline-block px-2 py-0.5 rounded-md bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 font-mono font-bold text-[10px] uppercase">
+                  1-Account-Per-Device Policy Hold
+                </span>
+                <h2 className="font-display font-extrabold text-base sm:text-lg text-slate-900 dark:text-white">
+                  Duplicate Account Detected on This Registered Device
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {user.restriction_reason ||
+                    'This physical device is already bound to another primary CashVibe account. Under our strict One-Account-Per-Registered-Device policy, secondary accounts on the same device are blocked from tasks, daily bonuses, spins, scratch cards, and referrals.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-1">
+              <div className="font-bold text-slate-800 dark:text-slate-200">
+                Your Existing Balance ({formatPaise(wallet?.available_paise)}) Is Preserved
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                If you legitimately upgraded or replaced your phone, submit a Device Replacement Request below for Admin review.
               </p>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {(!user?.discussion_group_verified || !user?.updates_channel_verified) && (
+
+            <form onSubmit={handleSubmitDeviceChangeRequest} className="space-y-2.5 pt-1">
+              <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                Submit Legitimate Phone Replacement Request
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={newDeviceIdInput}
+                  onChange={(e) => setNewDeviceIdInput(e.target.value)}
+                  placeholder="New Device Identifier"
+                  className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+                />
+                <input
+                  type="text"
+                  value={newDeviceModelInput}
+                  onChange={(e) => setNewDeviceModelInput(e.target.value)}
+                  placeholder="Phone Model (e.g. Android 15)"
+                  className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+                />
+              </div>
+              <textarea
+                rows={2}
+                value={deviceChangeReason}
+                onChange={(e) => setDeviceChangeReason(e.target.value)}
+                placeholder="Explain why you are transferring your account to this device..."
+                className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={submittingDeviceChange}
+                  className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-sm cursor-pointer disabled:opacity-50"
+                >
+                  {submittingDeviceChange ? 'Submitting Request...' : 'Submit Device Transfer Request'}
+                </button>
+                <a
+                  href={supportGroupUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 font-bold text-xs flex items-center gap-1.5"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  Contact Support (@Cashvibehelp)
+                </a>
+              </div>
+            </form>
+          </div>
+        ) : (
+          /* CASE B: MANDATORY 2-STEP VERIFICATION GATE (COMMUNITY + STRICT DEVICE BINDING) */
+          <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-lg space-y-5">
+            {/* Step 1: Mandatory Community Channels */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`w-6 h-6 rounded-lg font-mono font-bold text-xs flex items-center justify-center ${
+                      isCommunityVerified
+                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                        : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                    }`}
+                  >
+                    1
+                  </span>
+                  <h3 className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                    Mandatory Official Channel & Support Group
+                  </h3>
+                </div>
+                <span
+                  className={`px-2.5 py-0.5 rounded-md font-mono font-bold text-[10px] ${
+                    isCommunityVerified
+                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                      : 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
+                  }`}
+                >
+                  {isCommunityVerified ? 'VERIFIED ✓' : 'REQUIRED'}
+                </span>
+              </div>
+
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                Join both official CashVibe destinations to receive instant payout alerts, gift codes, and moderator support:
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <a
+                  href={updatesChannelUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 flex items-center justify-between hover:border-indigo-400 transition-colors"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Megaphone className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                    <div>
+                      <div className="font-bold text-xs text-slate-900 dark:text-white">@cashvibeUpdates</div>
+                      <div className="text-[10px] text-slate-500">Official Updates Channel</div>
+                    </div>
+                  </div>
+                  <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
+                </a>
+
+                <a
+                  href={supportGroupUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 flex items-center justify-between hover:border-emerald-400 transition-colors"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <MessageCircle className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <div>
+                      <div className="font-bold text-xs text-slate-900 dark:text-white">@Cashvibehelp</div>
+                      <div className="text-[10px] text-slate-500">Official Support Group</div>
+                    </div>
+                  </div>
+                  <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
+                </a>
+              </div>
+
+              {!isCommunityVerified && (
                 <button
                   onClick={handleVerifyChannels}
-                  className="px-3 py-1.5 rounded-xl bg-white text-orange-700 font-bold text-[11px] shadow-xs cursor-pointer"
+                  disabled={verifyingChannelsLoading}
+                  className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-sm cursor-pointer disabled:opacity-50"
                 >
-                  Verify 2 Channels
+                  {verifyingChannelsLoading
+                    ? 'Verifying Community Membership...'
+                    : '✅ I Have Joined Both — Verify Community Membership'}
                 </button>
               )}
-              {!user?.device_verified && (
+            </div>
+
+            <div className="border-t border-slate-200 dark:border-slate-800" />
+
+            {/* Step 2: Strict One-Account-Per-Device Hardware Binding */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`w-6 h-6 rounded-lg font-mono font-bold text-xs flex items-center justify-center ${
+                      user.device_verified
+                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                        : 'bg-emerald-600 text-white'
+                    }`}
+                  >
+                    2
+                  </span>
+                  <h3 className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                    Strict 1-Account-Per-Device Hardware Verification
+                  </h3>
+                </div>
+                <span
+                  className={`px-2.5 py-0.5 rounded-md font-mono font-bold text-[10px] ${
+                    user.device_verified
+                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                      : 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
+                  }`}
+                >
+                  {user.device_verified ? 'BOUND & VERIFIED ✓' : 'UNVERIFIED'}
+                </span>
+              </div>
+
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                CashVibe enforces a strict <strong>One-Account-Per-Registered-Device</strong> policy. You must bind and verify your physical device before accessing tasks, daily bonuses, spin wheel, scratch cards, or UPI withdrawals.
+              </p>
+
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 grid grid-cols-2 gap-2 text-[11px]">
+                <div>
+                  <span className="text-slate-400 block text-[10px]">Detected Platform</span>
+                  <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 truncate block">
+                    {clientDeviceProfile.platformOs}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block text-[10px]">Display & Hardware Profile</span>
+                  <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 truncate block">
+                    {clientDeviceProfile.screenGeometry}
+                  </span>
+                </div>
+              </div>
+
+              {!user.device_verified && (
                 <button
                   onClick={handleVerifyDevice}
-                  className="px-3 py-1.5 rounded-xl bg-slate-900 text-white font-bold text-[11px] shadow-xs cursor-pointer"
+                  disabled={verifyingDeviceLoading}
+                  className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-display font-bold text-xs sm:text-sm shadow-md flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                 >
-                  Register Primary Device
+                  <ShieldCheck className="w-4 h-4" />
+                  {verifyingDeviceLoading
+                    ? 'Verifying & Binding Physical Device...'
+                    : '🛡️ Verify & Bind This Primary Device Now'}
                 </button>
               )}
             </div>
           </div>
         )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="pb-20 max-w-4xl mx-auto px-3 sm:px-4 pt-3">
 
       {/* ====================================================================
           TAB 1: HOME (Compact Mobile-First Hero, Check-In, Free Spin/Scratch, Compact Tasks)

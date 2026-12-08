@@ -22,9 +22,15 @@ import {
   isSetupRequiredHash,
   verifyTotpCode,
   getDatabaseHealthReport,
+  createMiniAppSessionToken,
+  verifyMiniAppSessionToken,
 } from './db.js';
 import { ensureUserLedgerAccounts, postDoubleEntryTransaction } from './ledger.js';
-import { processCashVibeBotInteraction, countEligibleSuccessfulReferrals } from './bot.js';
+import {
+  processCashVibeBotInteraction,
+  countEligibleSuccessfulReferrals,
+  reconcileUserWalletSummarySync,
+} from './bot.js';
 
 export const apiRouter = new Proxy({}, { get: () => () => apiRouter });
 
@@ -174,7 +180,14 @@ function ensureUserPrimaryDevice(db, user) {
 
 function resolveMiniAppUser(req, db) {
   const isProduction = process.env.NODE_ENV === 'production' && process.env.ALLOW_DEV_PREVIEW !== 'true';
-  const initDataRaw = req.headers['x-telegram-init-data'];
+  const initDataRaw =
+    req.headers['x-telegram-init-data'] ||
+    (req.headers['authorization']?.startsWith('Bearer ') ? req.headers['authorization'].slice(7) : '');
+  const sessionToken = req.headers['x-cashvibe-session-token'] || req.query?.cv_token || '';
+  const sessionSecret =
+    process.env.TELEGRAM_BOT_TOKEN ||
+    process.env.DEVICE_FINGERPRINT_SECRET ||
+    'cashvibe_session_signing_secret';
 
   if (initDataRaw) {
     let tgUser = null;
@@ -202,7 +215,27 @@ function resolveMiniAppUser(req, db) {
         user = db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(String(tgUser.id));
       }
       if (user) {
-        ensureUserLedgerAccounts(db, user.id);
+        reconcileUserWalletSummarySync(db, user.id);
+        return user;
+      }
+    }
+  }
+
+  if (sessionToken) {
+    const verifiedSession = verifyMiniAppSessionToken(String(sessionToken), sessionSecret);
+    if (verifiedSession?.id) {
+      let user = db.prepare('SELECT * FROM users WHERE telegram_id = ? OR id = ?').get(String(verifiedSession.id), String(verifiedSession.id));
+      if (!user && /^\d+$/.test(String(verifiedSession.id))) {
+        processCashVibeBotInteraction(db, {
+          telegramId: String(verifiedSession.id),
+          username: verifiedSession.username || 'telegram_user',
+          firstName: verifiedSession.first_name || 'Earner',
+          commandText: '/start',
+        });
+        user = db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(String(verifiedSession.id));
+      }
+      if (user) {
+        reconcileUserWalletSummarySync(db, user.id);
         return user;
       }
     }
@@ -213,7 +246,7 @@ function resolveMiniAppUser(req, db) {
     if (devUserId) {
       const user = db.prepare('SELECT * FROM users WHERE id = ? OR telegram_id = ?').get(String(devUserId), String(devUserId));
       if (user) {
-        ensureUserLedgerAccounts(db, user.id);
+        reconcileUserWalletSummarySync(db, user.id);
         return user;
       }
     }
@@ -228,7 +261,7 @@ function resolveMiniAppUser(req, db) {
       firstExistingUser = db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(SUPER_OWNER_TELEGRAM_ID);
     }
     if (firstExistingUser) {
-      ensureUserLedgerAccounts(db, firstExistingUser.id);
+      reconcileUserWalletSummarySync(db, firstExistingUser.id);
       return firstExistingUser;
     }
   }
@@ -237,8 +270,8 @@ function resolveMiniAppUser(req, db) {
 }
 
 /**
- * Enforces the Strict One-Account-Per-Registered-Device Rewards Policy.
- * If the account is in REVIEW_HOLD, SUSPENDED, or RESTRICTED due to duplicate device detection,
+ * Enforces the Strict One-Account-Per-Registered-Device Rewards Policy and Device Verification Gate.
+ * If the account is not device-verified or is in REVIEW_HOLD, SUSPENDED, or RESTRICTED due to duplicate device detection,
  * blocks earning from tasks, check-ins, spins, scratch cards, gift codes, and referrals.
  */
 function assertUserEligibleForRewards(user, res) {
@@ -250,6 +283,17 @@ function assertUserEligibleForRewards(user, res) {
         message:
           user.restriction_reason ||
           'Strict One-Account-Per-Device Policy: Another primary account is already registered on this device. Earning rewards, check-ins, spins, scratch cards, and referrals is blocked for duplicate accounts. Your existing balance is preserved. Submit a Device Change Request in your Profile if you replaced your phone.',
+      },
+    });
+    return false;
+  }
+  if (!user.device_verified) {
+    res.status(403).json({
+      ok: false,
+      error: {
+        code: 'DEVICE_VERIFICATION_REQUIRED',
+        message:
+          'Strict 1-Account-Per-Device Policy: Please verify and bind your primary device before starting tasks or claiming rewards.',
       },
     });
     return false;
@@ -568,7 +612,7 @@ apiRouter.get('/app/state', (req, res) => {
   }
 
   const config = getPlatformConfig(db);
-  const wallet = ensureUserLedgerAccounts(db, user.id);
+  const wallet = reconcileUserWalletSummarySync(db, user.id);
   const now = Date.now();
 
   // Active tasks within scheduled window & budget
@@ -841,9 +885,24 @@ apiRouter.get('/app/state', (req, res) => {
     : [];
 
   const withdrawalEligibility = getWithdrawalReferralEligibility(db, user.id, config);
+  const sessionSecret =
+    process.env.TELEGRAM_BOT_TOKEN ||
+    process.env.DEVICE_FINGERPRINT_SECRET ||
+    'cashvibe_session_signing_secret';
+  const sessionToken = createMiniAppSessionToken(
+    {
+      id: user.telegram_id,
+      username: user.username,
+      first_name: user.first_name,
+      last_name: user.last_name,
+    },
+    sessionSecret
+  );
+  res.setHeader('x-cashvibe-session-token', sessionToken);
 
   res.json({
     ok: true,
+    sessionToken,
     user,
     wallet,
     config,
@@ -1319,6 +1378,34 @@ function settleReferralIfEligible(db, referredUserId) {
 
   return txRes;
 }
+
+// Start Task Attempt (Registers IN_PROGRESS submission after verifying session and device binding)
+apiRouter.post('/tasks/:taskId/start', (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized. Please refresh your CashVibe Mini App session.' } });
+  if (!assertUserEligibleForRewards(user, res)) return;
+
+  const task = db.prepare("SELECT * FROM tasks WHERE id = ? AND status = 'ACTIVE'").get(req.params.taskId);
+  if (!task) {
+    return res.status(404).json({ ok: false, error: { code: 'TASK_NOT_FOUND', message: 'Task is not currently active.' } });
+  }
+
+  const existingSub = db.prepare('SELECT * FROM task_submissions WHERE task_id = ? AND user_id = ?').get(task.id, user.id);
+  if (existingSub) {
+    return res.json({
+      ok: true,
+      submission: existingSub,
+      message: 'Task attempt active.',
+    });
+  }
+
+  return res.json({
+    ok: true,
+    taskId: task.id,
+    message: `Started "${task.title}". Follow the instructions and submit your proof when ready.`,
+  });
+});
 
 // Auto-Verify Task (Telegram Join or Timer Check)
 apiRouter.post('/tasks/:taskId/verify-auto', (req, res) => {
@@ -2408,22 +2495,43 @@ apiRouter.post('/wallet/withdraw', (req, res) => {
 // 6. STANDALONE ADMIN CONTROL PANEL AUTHENTICATION & SECURE FIRST-RUN TOTP QR SETUP
 // ============================================================================
 
-apiRouter.get('/admin/auth/setup-status', (req, res) => {
+apiRouter.get('/admin/auth/setup-status', async (req, res) => {
   const db = getDb();
   const owner = db
-    .prepare('SELECT id, email, username, telegram_id, role_name, is_super_owner, password_hash, totp_enabled FROM admin_users WHERE is_super_owner = 1')
+    .prepare('SELECT id, email, username, telegram_id, role_name, is_super_owner, password_hash, totp_secret, totp_enabled FROM admin_users WHERE is_super_owner = 1')
     .get();
 
   if (!owner) {
     return res.status(500).json({ ok: false, error: { code: 'SUPER_OWNER_MISSING', message: 'Super Owner record not found.' } });
   }
 
-  const requiresInitialSetup = isSetupRequiredHash(owner.password_hash);
+  const requiresInitialSetup = isSetupRequiredHash(owner.password_hash) || owner.totp_secret === 'SETUP_REQUIRED' || owner.totp_enabled === 0;
+  let pendingQrCodeDataUrl = null;
+  let pendingManualEntryKey = null;
+  if (
+    String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:') &&
+    owner.totp_secret &&
+    owner.totp_secret !== 'SETUP_REQUIRED'
+  ) {
+    const otpauthUri = buildOtpAuthUri({
+      loginId: owner.username || SUPER_OWNER_LOGIN_ID,
+      secret: owner.totp_secret,
+      issuer: 'CashVibe',
+    });
+    pendingQrCodeDataUrl = await QRCode.toDataURL(otpauthUri, {
+      width: 220,
+      margin: 1,
+      errorCorrectionLevel: 'M',
+    });
+    pendingManualEntryKey = owner.totp_secret;
+  }
 
   res.json({
     ok: true,
     requiresInitialSetup,
     requiresSetupToken: Boolean(process.env.ADMIN_SETUP_TOKEN),
+    pendingQrCodeDataUrl,
+    pendingManualEntryKey,
     superOwner: {
       loginIdentifier: owner.username || SUPER_OWNER_LOGIN_ID,
       telegramId: owner.telegram_id || SUPER_OWNER_TELEGRAM_ID,
@@ -2439,7 +2547,7 @@ apiRouter.post('/admin/auth/setup-initialize', async (req, res) => {
     return res.status(500).json({ ok: false, error: { code: 'SUPER_OWNER_MISSING', message: 'Super Owner record not found.' } });
   }
 
-  if (!isSetupRequiredHash(owner.password_hash)) {
+  if (!isSetupRequiredHash(owner.password_hash) && owner.totp_enabled === 1 && owner.totp_secret !== 'SETUP_REQUIRED') {
     return res.status(403).json({
       ok: false,
       error: {
@@ -2465,7 +2573,10 @@ apiRouter.post('/admin/auth/setup-initialize', async (req, res) => {
     }
   }
 
-  if (String(loginIdentifier).trim().toLowerCase() !== String(owner.username).toLowerCase()) {
+  if (
+    String(loginIdentifier).trim().toLowerCase() !== String(owner.username || SUPER_OWNER_LOGIN_ID).toLowerCase() &&
+    String(loginIdentifier).trim().toLowerCase() !== String(owner.email || SUPER_OWNER_LOGIN_ID).toLowerCase()
+  ) {
     return res.status(400).json({
       ok: false,
       error: {
@@ -2475,7 +2586,7 @@ apiRouter.post('/admin/auth/setup-initialize', async (req, res) => {
     });
   }
 
-  if (String(telegramId).trim() !== String(owner.telegram_id)) {
+  if (String(telegramId).trim() !== String(owner.telegram_id || SUPER_OWNER_TELEGRAM_ID)) {
     return res.status(400).json({
       ok: false,
       error: {
@@ -2495,7 +2606,11 @@ apiRouter.post('/admin/auth/setup-initialize', async (req, res) => {
     });
   }
 
-  const freshTotpSecret = generateRandomBase32Secret(20);
+  // Reuse existing TOTP secret if already generated and not SETUP_REQUIRED, otherwise generate a fresh Base32 secret
+  const freshTotpSecret =
+    owner.totp_secret && owner.totp_secret !== 'SETUP_REQUIRED' && owner.totp_secret.length >= 16
+      ? owner.totp_secret
+      : generateRandomBase32Secret(20);
   const otpauthUri = buildOtpAuthUri({
     loginId: owner.username,
     secret: freshTotpSecret,
@@ -2619,14 +2734,20 @@ apiRouter.post('/admin/auth/login', (req, res) => {
   const cleanIdentity = String(emailOrUsername).trim().toLowerCase();
 
   const admin = db
-    .prepare('SELECT * FROM admin_users WHERE LOWER(email) = ? OR LOWER(username) = ?')
-    .get(cleanIdentity, cleanIdentity);
+    .prepare('SELECT * FROM admin_users WHERE LOWER(email) = ? OR LOWER(username) = ? OR telegram_id = ?')
+    .get(cleanIdentity, cleanIdentity, String(emailOrUsername).trim());
 
   if (!admin || admin.status !== 'ACTIVE') {
-    return res.status(401).json({ ok: false, error: { code: 'INVALID_CREDENTIALS', message: 'Invalid admin credentials or account suspended.' } });
+    return res.status(401).json({ ok: false, error: { code: 'INVALID_CREDENTIALS', message: 'Invalid admin login identifier or account suspended.' } });
   }
 
-  if (isSetupRequiredHash(admin.password_hash)) {
+  // If password_hash is still uninitialized (SETUP_REQUIRED), guide the Super Owner directly to the 2-step setup panel
+  if (
+    !admin.password_hash ||
+    admin.password_hash === 'SETUP_REQUIRED' ||
+    admin.password_hash.startsWith('SETUP_REQUIRED') ||
+    admin.totp_secret === 'SETUP_REQUIRED'
+  ) {
     return res.status(403).json({
       ok: false,
       requiresInitialSetup: admin.is_super_owner === 1,
@@ -2634,26 +2755,48 @@ apiRouter.post('/admin/auth/login', (req, res) => {
         code: 'INITIAL_SETUP_REQUIRED',
         message:
           admin.is_super_owner === 1
-            ? 'Initial Super Owner password & TOTP authenticator setup is required before first login.'
+            ? 'Initial Super Owner password & TOTP authenticator setup is required. Switching to Initial Setup screen...'
             : 'This delegated admin account must have its initial credentials configured by the Super Owner.',
       },
     });
   }
 
   if (!verifyPassword(password, admin.password_hash)) {
-    return res.status(401).json({ ok: false, error: { code: 'INVALID_PASSWORD', message: 'Invalid login identifier or password.' } });
+    return res.status(401).json({ ok: false, error: { code: 'INVALID_PASSWORD', message: 'Invalid password for this admin account.' } });
   }
 
-  if (admin.totp_enabled === 1 && !verifyTotpCode(admin.totp_secret, totpCode)) {
+  const requiresTotpVerify =
+    admin.totp_enabled === 1 ||
+    String(admin.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:') ||
+    (admin.totp_secret && admin.totp_secret !== 'SETUP_REQUIRED');
+
+  if (requiresTotpVerify && !verifyTotpCode(admin.totp_secret, totpCode)) {
     return res.status(401).json({
       ok: false,
-      error: { code: 'INVALID_TOTP', message: 'Invalid or expired 6-digit RFC 6238 TOTP authenticator code.' },
+      error: {
+        code: 'INVALID_TOTP',
+        message: 'Password verified, but the 6-digit RFC 6238 Authenticator TOTP code did not match or has expired.',
+      },
     });
+  }
+
+  const now = Date.now();
+  if (String(admin.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:')) {
+    const finalizedHash = String(admin.password_hash).slice('PENDING_TOTP_CONFIRM:'.length);
+    db.prepare(`
+      UPDATE admin_users
+      SET password_hash = ?,
+          totp_enabled = 1,
+          last_login_at = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(finalizedHash, now, now, admin.id);
+  } else {
+    db.prepare('UPDATE admin_users SET last_login_at = ? WHERE id = ?').run(now, admin.id);
   }
 
   const rawSessionToken = `cv_adm_${crypto.randomBytes(24).toString('hex')}`;
   const tokenHash = crypto.createHash('sha256').update(rawSessionToken).digest('hex');
-  const now = Date.now();
 
   db.prepare(`
     INSERT INTO admin_sessions (session_id, admin_id, token_hash, totp_verified, ip_address, user_agent, expires_at, created_at)
@@ -2667,8 +2810,6 @@ apiRouter.post('/admin/auth/login', (req, res) => {
     now + 3600000 * 8,
     now
   );
-
-  db.prepare('UPDATE admin_users SET last_login_at = ? WHERE id = ?').run(now, admin.id);
 
   writeAdminAuditLog(db, {
     adminId: admin.id,

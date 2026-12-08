@@ -238,6 +238,12 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       if (data.ok) {
         setRequiresInitialSetup(Boolean(data.requiresInitialSetup));
         setRequiresSetupToken(Boolean(data.requiresSetupToken));
+        if (data.pendingQrCodeDataUrl) {
+          setSetupQrDataUrl(data.pendingQrCodeDataUrl);
+        }
+        if (data.pendingManualEntryKey) {
+          setSetupManualBase32Key(data.pendingManualEntryKey);
+        }
         if (data.superOwner?.loginIdentifier) {
           setEmailOrUsername(data.superOwner.loginIdentifier);
         }
@@ -1087,8 +1093,24 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                       ? 'Verifying Authenticator Code...'
                       : 'Confirm 6-Digit TOTP & Lock Initial Setup'}
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setSetupQrDataUrl(null)}
+                    className="w-full py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    ← Re-enter Initial Password
+                  </button>
                 </form>
               )}
+              <div className="text-center">
+                <button
+                  type="button"
+                  onClick={() => setRequiresInitialSetup(false)}
+                  className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                >
+                  Already configured Password & TOTP? Switch to Standard Login →
+                </button>
+              </div>
             </div>
           ) : (
             <form onSubmit={handleAdminLogin} className="space-y-4">
