@@ -1,7 +1,7 @@
 # ============================================================================
 # CashVibe — Cloudflare Workers + D1 Production Configuration
 # ============================================================================
-name = "cashvibe-backend-worker"
+name = "cashvibe"
 main = "backend/cloudflare-worker.js"
 compatibility_date = "2025-02-01"
 compatibility_flags = ["nodejs_compat"]
