@@ -95,6 +95,8 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   const [setupTokenInput, setSetupTokenInput] = useState('');
   const [setupQrDataUrl, setSetupQrDataUrl] = useState<string | null>(null);
   const [setupManualBase32Key, setSetupManualBase32Key] = useState<string | null>(null);
+  const [setupOtpauthUri, setSetupOtpauthUri] = useState<string | null>(null);
+  const [setupForceRegenerateSecret, setSetupForceRegenerateSecret] = useState(false);
   const [setupConfirmTotpCode, setSetupConfirmTotpCode] = useState('');
 
   // Admin Bundle State
@@ -231,6 +233,16 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   const [adjustRupees, setAdjustRupees] = useState('10');
   const [adjustReason, setAdjustReason] = useState('Goodwill promotional bonus');
 
+  const isValidClientBase32Key = (key: unknown): key is string => {
+    if (typeof key !== 'string') return false;
+    const trimmed = key.trim();
+    if (!/^[A-Z2-7]{16,64}$/.test(trimmed)) return false;
+    if (trimmed.includes('CHANGE_ME') || trimmed.includes('SETUP_REQUIRED') || trimmed.includes('PLACEHOLDER')) {
+      return false;
+    }
+    return true;
+  };
+
   const fetchAdminSetupStatus = async () => {
     try {
       const res = await apiFetch('/api/v1/admin/auth/setup-status');
@@ -238,11 +250,14 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       if (data.ok) {
         setRequiresInitialSetup(Boolean(data.requiresInitialSetup));
         setRequiresSetupToken(Boolean(data.requiresSetupToken));
-        if (data.pendingQrCodeDataUrl) {
+        if (data.pendingQrCodeDataUrl && isValidClientBase32Key(data.pendingManualEntryKey)) {
           setSetupQrDataUrl(data.pendingQrCodeDataUrl);
-        }
-        if (data.pendingManualEntryKey) {
-          setSetupManualBase32Key(data.pendingManualEntryKey);
+          setSetupManualBase32Key(data.pendingManualEntryKey.trim());
+          setSetupOtpauthUri(data.pendingOtpauthUri || null);
+        } else {
+          setSetupQrDataUrl(null);
+          setSetupManualBase32Key(null);
+          setSetupOtpauthUri(null);
         }
         if (data.superOwner?.loginIdentifier) {
           setEmailOrUsername(data.superOwner.loginIdentifier);
@@ -379,16 +394,19 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          loginIdentifier: emailOrUsername,
-          telegramId: setupTelegramId,
+          loginIdentifier: emailOrUsername.trim(),
+          telegramId: setupTelegramId.trim(),
           newPassword: setupNewPassword,
           setupToken: setupTokenInput,
+          regenerateSecret: setupForceRegenerateSecret,
         }),
       });
       const data = await res.json();
-      if (data.ok) {
+      if (data.ok && isValidClientBase32Key(data.manualEntryKey)) {
         setSetupQrDataUrl(data.qrCodeDataUrl);
-        setSetupManualBase32Key(data.manualEntryKey);
+        setSetupManualBase32Key(data.manualEntryKey.trim());
+        setSetupOtpauthUri(data.otpauthUri || null);
+        setSetupForceRegenerateSecret(false);
         showToast(data.message, 'success');
       } else {
         showToast(data.error?.message || 'Could not initialize Super Owner setup', 'error');
@@ -402,11 +420,12 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     e.preventDefault();
     setAuthLoading(true);
     try {
+      const cleanCode = setupConfirmTotpCode.replace(/\D/g, '').slice(0, 6);
       const res = await apiFetch('/api/v1/admin/auth/setup-confirm-totp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          totpCode: setupConfirmTotpCode,
+          totpCode: cleanCode,
         }),
       });
       const data = await res.json();
@@ -414,7 +433,9 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
         setRequiresInitialSetup(false);
         setSetupQrDataUrl(null);
         setSetupManualBase32Key(null);
+        setSetupOtpauthUri(null);
         setSetupNewPassword('');
+        setSetupConfirmTotpCode('');
         setSessionToken(data.sessionToken);
         setCurrentAdmin(data.admin);
         showToast(data.message || 'Super Owner setup completed and locked!', 'success');
@@ -431,10 +452,11 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     e.preventDefault();
     setAuthLoading(true);
     try {
+      const cleanCode = totpCode.replace(/\D/g, '').slice(0, 6);
       const res = await apiFetch('/api/v1/admin/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ emailOrUsername, password, totpCode }),
+        body: JSON.stringify({ emailOrUsername: emailOrUsername.trim(), password, totpCode: cleanCode }),
       });
       const data = await res.json();
       if (data.ok) {
@@ -447,6 +469,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       } else {
         if (data.requiresInitialSetup) {
           setRequiresInitialSetup(true);
+          await fetchAdminSetupStatus();
         }
         showToast(data.error?.message || 'Login failed', 'error');
       }
@@ -1052,7 +1075,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                 <form onSubmit={handleConfirmSuperOwnerTotpSetup} className="space-y-4">
                   <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 flex flex-col items-center text-center space-y-3">
                     <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                      Scan in Google Authenticator, Authy, or 1Password
+                      Scan QR or Enter RFC 4648 Base32 Key in Google Authenticator
                     </div>
                     <img
                       src={setupQrDataUrl}
@@ -1060,11 +1083,43 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                       className="w-48 h-48 rounded-2xl border border-slate-200 bg-white p-2 shadow-sm"
                     />
                     {setupManualBase32Key && (
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Manual Base32 Key:{' '}
-                        <code className="px-2 py-0.5 rounded bg-slate-200/70 dark:bg-slate-900 font-mono font-bold text-slate-900 dark:text-emerald-300 select-all">
-                          {setupManualBase32Key}
-                        </code>
+                      <div className="w-full space-y-2 text-[11px] text-slate-500 dark:text-slate-400">
+                        <div>
+                          RFC 4648 Base32 Key (A–Z & 2–7 only, 32 chars):
+                        </div>
+                        <div className="flex items-center justify-center gap-2">
+                          <code className="px-2.5 py-1.5 rounded-lg bg-slate-200/80 dark:bg-slate-900 font-mono text-xs font-bold text-slate-900 dark:text-emerald-300 select-all break-all">
+                            {setupManualBase32Key}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(setupManualBase32Key);
+                              showToast('RFC 4648 Base32 TOTP key copied to clipboard!', 'success');
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white text-[11px] font-bold hover:bg-indigo-500 transition-colors cursor-pointer shrink-0"
+                          >
+                            Copy Key
+                          </button>
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          Account: <span className="font-mono font-semibold">{emailOrUsername}</span> · Issuer:{' '}
+                          <span className="font-mono font-semibold">CashVibe</span> · Type: Time-based (SHA1, 6 digits, 30s)
+                        </div>
+                        {setupOtpauthUri && (
+                          <div className="pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(setupOtpauthUri);
+                                showToast('otpauth:// URI copied to clipboard!', 'success');
+                              }}
+                              className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                            >
+                              Copy full otpauth:// URI
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1075,10 +1130,11 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                     </label>
                     <input
                       type="text"
+                      inputMode="numeric"
                       required
                       maxLength={6}
                       value={setupConfirmTotpCode}
-                      onChange={(e) => setSetupConfirmTotpCode(e.target.value)}
+                      onChange={(e) => setSetupConfirmTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                       placeholder="000000"
                       className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-base font-bold tracking-widest text-center"
                     />
@@ -1095,10 +1151,16 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setSetupQrDataUrl(null)}
+                    onClick={() => {
+                      setSetupForceRegenerateSecret(true);
+                      setSetupQrDataUrl(null);
+                      setSetupManualBase32Key(null);
+                      setSetupOtpauthUri(null);
+                      setSetupConfirmTotpCode('');
+                    }}
                     className="w-full py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
                   >
-                    ← Re-enter Initial Password
+                    ← Change Password or Generate a Fresh Base32 TOTP Key
                   </button>
                 </form>
               )}
@@ -1146,9 +1208,10 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                 </label>
                 <input
                   type="text"
+                  inputMode="numeric"
                   maxLength={6}
                   value={totpCode}
-                  onChange={(e) => setTotpCode(e.target.value)}
+                  onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                   placeholder="6-digit code from Authenticator app"
                   className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-base font-bold tracking-widest"
                 />
@@ -1161,6 +1224,18 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
               >
                 {authLoading ? 'Verifying Credentials & TOTP...' : 'Verify TOTP & Enter Admin Console'}
               </button>
+              <div className="text-center pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRequiresInitialSetup(true);
+                    fetchAdminSetupStatus();
+                  }}
+                  className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                >
+                  Need to complete or re-verify One-Time TOTP Setup? Open Setup Screen →
+                </button>
+              </div>
             </form>
           )}
 

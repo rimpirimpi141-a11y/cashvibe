@@ -20,6 +20,8 @@ import {
   hashPassword,
   verifyPassword,
   isSetupRequiredHash,
+  isValidBase32TotpSecret,
+  isSetupRequiredTotpSecret,
   generateRandomBase32Secret,
   buildOtpAuthUri,
   verifyTotpWindow,
@@ -134,14 +136,13 @@ async function inspectD1DatabaseHealth(d1) {
           so.role_name === 'SUPER_OWNER'
       );
       superOwnerSetupRequired = Boolean(
-        so && (isSetupRequiredHash(so.password_hash) || so.totp_secret === 'SETUP_REQUIRED' || so.totp_enabled === 0)
+        so && (isSetupRequiredHash(so.password_hash) || !isValidBase32TotpSecret(so.totp_secret) || Number(so.totp_enabled) === 0)
       );
       superOwnerCredentialsPreserved = Boolean(
         so &&
           !isSetupRequiredHash(so.password_hash) &&
-          so.totp_secret &&
-          so.totp_secret !== 'SETUP_REQUIRED' &&
-          so.totp_enabled === 1
+          isValidBase32TotpSecret(so.totp_secret) &&
+          Number(so.totp_enabled) === 1
       );
 
       const ss = await d1
@@ -3666,34 +3667,54 @@ export default {
           );
         }
 
+        let activeTotpSecret = String(owner.totp_secret || '').trim();
+        let hasValidTotpSecret = isValidBase32TotpSecret(activeTotpSecret);
+
+        // If password was already set in Step 1 (PENDING_TOTP_CONFIRM:) or a valid password exists
+        // while totp_secret in D1 was an invalid placeholder (e.g., CHANGE_ME_TOTP_SECRET_16CHARS),
+        // immediately replace the invalid placeholder in D1 with a real 32-char RFC 4648 Base32 secret.
+        if (
+          !hasValidTotpSecret &&
+          (String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:') || !isSetupRequiredHash(owner.password_hash))
+        ) {
+          activeTotpSecret = generateRandomBase32Secret(20);
+          hasValidTotpSecret = true;
+          await d1
+            .prepare(`UPDATE admin_users SET totp_secret = ?, totp_enabled = 0, updated_at = ? WHERE id = ? AND is_super_owner = 1`)
+            .bind(activeTotpSecret, new Date().toISOString(), owner.id)
+            .run();
+        }
+
         const requiresInitialSetup =
           isSetupRequiredHash(owner.password_hash) ||
-          owner.totp_secret === 'SETUP_REQUIRED' ||
+          !hasValidTotpSecret ||
           Number(owner.totp_enabled) === 0;
 
         let pendingQrCodeDataUrl = null;
         let pendingManualEntryKey = null;
+        let pendingOtpauthUri = null;
         if (
-          String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:') &&
-          owner.totp_secret &&
-          owner.totp_secret !== 'SETUP_REQUIRED'
+          hasValidTotpSecret &&
+          (String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:') ||
+            (!isSetupRequiredHash(owner.password_hash) && Number(owner.totp_enabled) === 0))
         ) {
-          const otpauthUri = buildOtpAuthUri({
+          pendingOtpauthUri = buildOtpAuthUri({
             loginId: owner.username || owner.email || SUPER_OWNER_LOGIN_ID,
-            secret: owner.totp_secret,
+            secret: activeTotpSecret,
             issuer: 'CashVibe',
           });
-          pendingQrCodeDataUrl = generateQrCodeSvgDataUrl(otpauthUri);
-          pendingManualEntryKey = owner.totp_secret;
+          pendingQrCodeDataUrl = generateQrCodeSvgDataUrl(pendingOtpauthUri);
+          pendingManualEntryKey = activeTotpSecret;
         }
 
         return jsonResponse(
           {
             ok: true,
             requiresInitialSetup,
-            requiresSetupToken: Boolean(env.ADMIN_SETUP_TOKEN),
+            requiresSetupToken: false,
             pendingQrCodeDataUrl,
             pendingManualEntryKey,
+            pendingOtpauthUri,
             superOwner: {
               loginIdentifier: owner.username || owner.email || SUPER_OWNER_LOGIN_ID,
               telegramId: owner.telegram_id || SUPER_OWNER_TELEGRAM_ID,
@@ -3718,8 +3739,7 @@ export default {
         if (
           !isSetupRequiredHash(owner.password_hash) &&
           Number(owner.totp_enabled) === 1 &&
-          owner.totp_secret &&
-          owner.totp_secret !== 'SETUP_REQUIRED'
+          isValidBase32TotpSecret(owner.totp_secret)
         ) {
           return jsonResponse(
             {
@@ -3735,18 +3755,12 @@ export default {
         }
 
         const body = await request.json().catch(() => ({}));
-        const { loginIdentifier = '', telegramId = '', newPassword = '', setupToken = '' } = body;
-
-        if (env.ADMIN_SETUP_TOKEN) {
-          const expectedToken = String(env.ADMIN_SETUP_TOKEN).trim();
-          if (String(setupToken || '').trim() !== expectedToken) {
-            return jsonResponse(
-              { ok: false, error: { code: 'INVALID_SETUP_TOKEN', message: 'Invalid ADMIN_SETUP_TOKEN provided.' } },
-              403,
-              request
-            );
-          }
-        }
+        const {
+          loginIdentifier = '',
+          telegramId = '',
+          newPassword = '',
+          regenerateSecret = false,
+        } = body;
 
         const cleanLogin = String(loginIdentifier).trim().toLowerCase();
         const expectedLogin = String(owner.username || owner.email || SUPER_OWNER_LOGIN_ID).trim().toLowerCase();
@@ -3792,10 +3806,15 @@ export default {
           );
         }
 
-        const freshTotpSecret =
-          owner.totp_secret && owner.totp_secret !== 'SETUP_REQUIRED' && owner.totp_secret.length >= 16
-            ? owner.totp_secret
-            : generateRandomBase32Secret(20);
+        const shouldReuseValidSecret =
+          !regenerateSecret &&
+          String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:') &&
+          isValidBase32TotpSecret(owner.totp_secret);
+
+        const freshTotpSecret = shouldReuseValidSecret
+          ? String(owner.totp_secret).trim()
+          : generateRandomBase32Secret(20);
+
         const otpauthUri = buildOtpAuthUri({
           loginId: owner.username || SUPER_OWNER_LOGIN_ID,
           secret: freshTotpSecret,
@@ -3809,6 +3828,7 @@ export default {
             `UPDATE admin_users
              SET password_hash = ?,
                  totp_secret = ?,
+                 totp_enabled = 0,
                  updated_at = ?
              WHERE id = ? AND is_super_owner = 1`
           )
@@ -3825,7 +3845,7 @@ export default {
             issuer: 'CashVibe',
             accountName: owner.username || SUPER_OWNER_LOGIN_ID,
             message:
-              'Scan the authenticator QR code with Google Authenticator or Authy, then enter the 6-digit code to finalize setup.',
+              'Scan the QR code or enter the 32-character RFC 4648 Base32 key into Google Authenticator, then enter the 6-digit code to lock setup.',
           },
           200,
           request
@@ -3842,7 +3862,11 @@ export default {
           );
         }
 
-        if (!String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:')) {
+        const isPendingHash = String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:');
+        const hasFinalizedPasswordWithoutTotp =
+          !isSetupRequiredHash(owner.password_hash) && Number(owner.totp_enabled) === 0;
+
+        if (!isPendingHash && !hasFinalizedPasswordWithoutTotp) {
           return jsonResponse(
             {
               ok: false,
@@ -3856,15 +3880,30 @@ export default {
           );
         }
 
+        if (!isValidBase32TotpSecret(owner.totp_secret)) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'INVALID_TOTP_SECRET_STATE',
+                message: 'No valid Base32 TOTP secret is active. Please click "Generate New TOTP Secret & QR Code" first.',
+              },
+            },
+            400,
+            request
+          );
+        }
+
         const body = await request.json().catch(() => ({}));
-        const totpCode = String(body.totpCode || '').trim();
+        const totpCode = String(body.totpCode || '').replace(/[\s-]/g, '');
         if (!verifyTotpWindow(owner.totp_secret, totpCode)) {
           return jsonResponse(
             {
               ok: false,
               error: {
                 code: 'INVALID_TOTP',
-                message: 'The 6-digit TOTP code did not match. Ensure your phone clock is synced and scan the QR code again.',
+                message:
+                  'The 6-digit TOTP code did not match the active Base32 secret. Verify that Google Authenticator has the exact Base32 key shown above and that your phone clock is synced.',
               },
             },
             401,
@@ -3872,7 +3911,9 @@ export default {
           );
         }
 
-        const finalizedPasswordHash = String(owner.password_hash).slice('PENDING_TOTP_CONFIRM:'.length);
+        const finalizedPasswordHash = isPendingHash
+          ? String(owner.password_hash).slice('PENDING_TOTP_CONFIRM:'.length)
+          : String(owner.password_hash);
         const nowIso = new Date().toISOString();
         const expiresIso = new Date(Date.now() + 8 * 3600 * 1000).toISOString();
         const rawSessionToken = `cv_adm_${crypto.randomBytes(24).toString('hex')}`;
@@ -3950,7 +3991,7 @@ export default {
         const body = await request.json().catch(() => ({}));
         const loginInput = String(body.emailOrUsername || body.loginId || body.username || '').trim();
         const password = String(body.password || '');
-        const totpCode = String(body.totpCode || body.totp || '').trim();
+        const totpCode = String(body.totpCode || body.totp || '').replace(/[\s-]/g, '');
 
         const admin = await d1
           .prepare(
@@ -3975,13 +4016,13 @@ export default {
           );
         }
 
-        // If password_hash is still uninitialized (SETUP_REQUIRED), guide the Super Owner directly to the 2-step setup panel
-        if (
-          !admin.password_hash ||
-          admin.password_hash === 'SETUP_REQUIRED' ||
-          admin.password_hash.startsWith('SETUP_REQUIRED') ||
-          admin.totp_secret === 'SETUP_REQUIRED'
-        ) {
+        const isPendingPassword = String(admin.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:');
+        const hasValidPassword = isPendingPassword || !isSetupRequiredHash(admin.password_hash);
+        const hasValidTotp = isValidBase32TotpSecret(admin.totp_secret);
+
+        // If password or TOTP secret is uninitialized or still holds a placeholder like CHANGE_ME_TOTP_SECRET_16CHARS,
+        // guide the Super Owner directly to the 2-step setup panel
+        if (!hasValidPassword || !hasValidTotp) {
           return jsonResponse(
             {
               ok: false,
@@ -3990,7 +4031,7 @@ export default {
                 code: 'INITIAL_SETUP_REQUIRED',
                 message:
                   Number(admin.is_super_owner) === 1
-                    ? 'Initial Super Owner password & TOTP authenticator setup is required. Switching to Initial Setup screen...'
+                    ? 'Initial Super Owner password & RFC 4648 Base32 TOTP authenticator setup is required. Switching to Initial Setup screen...'
                     : 'This delegated admin account must have its initial credentials configured by the Super Owner.',
               },
             },
@@ -4013,19 +4054,14 @@ export default {
           );
         }
 
-        const requiresTotpVerify =
-          Number(admin.totp_enabled) === 1 ||
-          String(admin.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:') ||
-          (admin.totp_secret && admin.totp_secret !== 'SETUP_REQUIRED');
-
-        if (requiresTotpVerify && !verifyTotpWindow(admin.totp_secret, totpCode)) {
+        if (!verifyTotpWindow(admin.totp_secret, totpCode)) {
           return jsonResponse(
             {
               ok: false,
               error: {
                 code: 'INVALID_TOTP',
                 message:
-                  'Password verified, but the 6-digit RFC 6238 Authenticator TOTP code did not match or has expired.',
+                  'Password verified, but the 6-digit RFC 6238 Authenticator TOTP code did not match or has expired. Ensure your Authenticator app is enrolled with the current Base32 key and your device clock is set to automatic time.',
               },
             },
             401,
@@ -4039,8 +4075,10 @@ export default {
         const tokenHash = crypto.createHash('sha256').update(rawSessionToken).digest('hex');
         const clientIp = request.headers.get('CF-Connecting-IP') || '0.0.0.0';
 
-        if (String(admin.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:')) {
-          const finalizedHash = String(admin.password_hash).slice('PENDING_TOTP_CONFIRM:'.length);
+        if (isPendingPassword || Number(admin.totp_enabled) !== 1) {
+          const finalizedHash = isPendingPassword
+            ? String(admin.password_hash).slice('PENDING_TOTP_CONFIRM:'.length)
+            : String(admin.password_hash);
           await d1
             .prepare(
               `UPDATE admin_users

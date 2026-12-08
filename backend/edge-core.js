@@ -293,16 +293,68 @@ export function verifyPassword(password, storedHash) {
 }
 
 export function isSetupRequiredHash(storedHash) {
-  return (
-    !storedHash ||
-    storedHash === 'SETUP_REQUIRED' ||
-    storedHash.startsWith('SETUP_REQUIRED') ||
-    storedHash.startsWith('PENDING_TOTP_CONFIRM:') ||
-    storedHash.startsWith('$2b$12$CashVibe')
-  );
+  if (!storedHash || typeof storedHash !== 'string') return true;
+  const trimmed = storedHash.trim();
+  if (
+    !trimmed ||
+    trimmed === 'SETUP_REQUIRED' ||
+    trimmed.startsWith('SETUP_REQUIRED') ||
+    trimmed.startsWith('CHANGE_ME') ||
+    trimmed.startsWith('PLACEHOLDER') ||
+    trimmed.startsWith('PENDING_TOTP_CONFIRM:') ||
+    trimmed.startsWith('$2b$12$CashVibe')
+  ) {
+    return true;
+  }
+  const isValidPbkdf2 = /^pbkdf2_sha256\$\d+\$[a-fA-F0-9]+\$[a-fA-F0-9]+$/.test(trimmed);
+  const isValidSha256Hex = /^[a-fA-F0-9]{64}$/.test(trimmed);
+  return !isValidPbkdf2 && !isValidSha256Hex;
 }
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+const INVALID_TOTP_PLACEHOLDER_PATTERNS = [
+  'SETUP_REQUIRED',
+  'CHANGE_ME',
+  'CHANGEME',
+  'PLACEHOLDER',
+  'DEFAULT',
+  'EXAMPLE',
+  'YOUR_SECRET',
+  'YOURSECRET',
+  'TOTP_SECRET',
+  'TOTPSECRET',
+  'DUMMY',
+  'TODO',
+  'TESTSECRET'
+];
+
+/**
+ * Validates that a TOTP secret is strictly RFC 4648 Base32 (uppercase A-Z and 2-7 only, 16-64 chars)
+ * and is never an unconfigured placeholder like CHANGE_ME_TOTP_SECRET_16CHARS or SETUP_REQUIRED.
+ */
+export function isValidBase32TotpSecret(secret) {
+  if (!secret || typeof secret !== 'string') return false;
+  const trimmed = secret.trim();
+  // Must strictly contain only uppercase A-Z and digits 2-7 (no underscores, 0, 1, 8, 9, lowercase, or spaces)
+  if (!/^[A-Z2-7]{16,64}$/.test(trimmed)) {
+    return false;
+  }
+  for (const pattern of INVALID_TOTP_PLACEHOLDER_PATTERNS) {
+    if (trimmed.includes(pattern)) {
+      return false;
+    }
+  }
+  // Reject trivial single-character repeats like AAAAAAAAAAAAAAAA
+  if (/^([A-Z2-7])\1+$/.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
+export function isSetupRequiredTotpSecret(secret) {
+  return !isValidBase32TotpSecret(secret);
+}
 
 export function generateRandomBase32Secret(byteLength = 20) {
   const bytes = crypto.randomBytes(byteLength);
@@ -324,7 +376,7 @@ export function generateRandomBase32Secret(byteLength = 20) {
 }
 
 function base32ToBuffer(base32) {
-  const cleaned = String(base32 || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+  const cleaned = String(base32 || '').trim().toUpperCase().replace(/[^A-Z2-7]/g, '');
   let bits = 0;
   let value = 0;
   const bytes = [];
@@ -342,9 +394,12 @@ function base32ToBuffer(base32) {
 }
 
 export function buildTotpOtpAuthUri({ secret, accountName, loginId, issuer = 'CashVibe' }) {
-  const encodedIssuer = encodeURIComponent(issuer);
-  const encodedAccount = encodeURIComponent(accountName || loginId || SUPER_OWNER_LOGIN_ID);
-  return `otpauth://totp/${encodedIssuer}:${encodedAccount}?secret=${secret}&issuer=${encodedIssuer}&algorithm=SHA1&digits=6&period=30`;
+  const cleanSecret = String(secret || '').trim().toUpperCase().replace(/[^A-Z2-7]/g, '');
+  const cleanIssuer = String(issuer || 'CashVibe').trim();
+  const cleanAccount = String(accountName || loginId || SUPER_OWNER_LOGIN_ID).trim();
+  const encodedIssuer = encodeURIComponent(cleanIssuer);
+  const encodedAccount = encodeURIComponent(cleanAccount);
+  return `otpauth://totp/${encodedIssuer}:${encodedAccount}?secret=${cleanSecret}&issuer=${encodedIssuer}&algorithm=SHA1&digits=6&period=30`;
 }
 
 export const buildOtpAuthUri = buildTotpOtpAuthUri;
@@ -368,12 +423,16 @@ export function generateTotpCode(secretBase32, timestampMs = Date.now()) {
 }
 
 export function verifyTotpWindow(secretBase32, code, timestampMs = Date.now()) {
-  if (!secretBase32 || secretBase32 === 'SETUP_REQUIRED' || !code || !/^\d{6}$/.test(String(code).trim())) {
+  if (!isValidBase32TotpSecret(secretBase32)) {
     return false;
   }
-  const cleanCode = String(code).trim();
-  for (const stepOffset of [-2, -1, 0, 1, 2]) {
-    const candidate = generateTotpCode(secretBase32, timestampMs + stepOffset * 30000);
+  const cleanCode = String(code || '').replace(/[\s-]/g, '');
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return false;
+  }
+  const cleanSecret = String(secretBase32).trim();
+  for (const stepOffset of [0, -1, 1, -2, 2]) {
+    const candidate = generateTotpCode(cleanSecret, timestampMs + stepOffset * 30000);
     if (candidate === cleanCode) return true;
   }
   return false;

@@ -19,6 +19,8 @@ import {
   hashPassword,
   verifyPassword,
   isSetupRequiredHash,
+  isValidBase32TotpSecret,
+  isSetupRequiredTotpSecret,
   generateRandomBase32Secret,
   buildTotpOtpAuthUri,
   buildOtpAuthUri,
@@ -43,6 +45,8 @@ export {
   hashPassword,
   verifyPassword,
   isSetupRequiredHash,
+  isValidBase32TotpSecret,
+  isSetupRequiredTotpSecret,
   generateRandomBase32Secret,
   buildTotpOtpAuthUri,
   buildOtpAuthUri,
@@ -119,13 +123,12 @@ export function getDatabaseHealthReport(db) {
       so.role_name === 'SUPER_OWNER'
     );
     superOwnerSetupRequired = Boolean(
-      so && (isSetupRequiredHash(so.password_hash) || so.totp_secret === 'SETUP_REQUIRED' || so.totp_enabled === 0)
+      so && (isSetupRequiredHash(so.password_hash) || !isValidBase32TotpSecret(so.totp_secret) || so.totp_enabled === 0)
     );
     superOwnerCredentialsPreserved = Boolean(
       so &&
       !isSetupRequiredHash(so.password_hash) &&
-      so.totp_secret &&
-      so.totp_secret !== 'SETUP_REQUIRED' &&
+      isValidBase32TotpSecret(so.totp_secret) &&
       so.totp_enabled === 1
     );
   } catch {
