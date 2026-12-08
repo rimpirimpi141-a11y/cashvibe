@@ -9,7 +9,6 @@
  * - Genuine double-entry integer-paise wallet transactions & UPI withdrawals
  */
 
-import express from 'express';
 import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import {
