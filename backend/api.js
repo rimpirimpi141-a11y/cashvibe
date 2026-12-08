@@ -26,7 +26,7 @@ import {
 import { ensureUserLedgerAccounts, postDoubleEntryTransaction } from './ledger.js';
 import { processCashVibeBotInteraction, countEligibleSuccessfulReferrals } from './bot.js';
 
-export const apiRouter = express.Router();
+export const apiRouter = new Proxy({}, { get: () => () => apiRouter });
 
 function computeDeviceFingerprintHash(rawValue, preservePrefix = '') {
   const str = String(rawValue || '');
