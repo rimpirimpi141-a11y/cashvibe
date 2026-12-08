@@ -919,8 +919,8 @@ async function setD1AdminBotState(d1, telegramId, stateObj) {
     }
     await d1
       .prepare(
-        `INSERT INTO system_settings (setting_key, setting_value_json, description, is_public, updated_at)
-         VALUES (?, ?, 'In-Bot Admin Interactive Wizard State', 0, ?)
+        `INSERT INTO system_settings (setting_key, setting_value_json, description, updated_at)
+         VALUES (?, ?, 'In-Bot Admin Interactive Wizard State', ?)
          ON CONFLICT(setting_key) DO UPDATE SET
            setting_value_json = excluded.setting_value_json,
            updated_at = excluded.updated_at`
@@ -1101,7 +1101,7 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
         .prepare(
           `INSERT INTO admin_users (
              id, telegram_id, username, email, role_name, is_super_owner,
-             password_hash, totp_secret_encrypted, totp_enabled, permissions_json, status, created_at
+             password_hash, totp_secret, totp_enabled, permissions_json, status, created_at
            ) VALUES (?, ?, ?, ?, 'ADMIN', 0, 'SETUP_REQUIRED', 'SETUP_REQUIRED', 0, ?, 'ACTIVE', ?)
            ON CONFLICT(telegram_id) DO UPDATE SET
              status = 'ACTIVE',
@@ -1277,13 +1277,13 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
       .prepare(
         `SELECT
            u.*,
-           COALESCE(w.available_paise, u.available_balance_paise, 0) AS avail_paise,
-           COALESCE(w.pending_paise, u.pending_balance_paise, 0) AS pend_paise,
-           COALESCE(w.lifetime_earned_paise, u.lifetime_earned_paise, 0) AS earned_paise,
-           COALESCE(w.withdrawn_paise, u.total_withdrawn_paise, 0) AS wd_paise,
+           COALESCE(w.available_paise, 0) AS avail_paise,
+           COALESCE(w.pending_paise, 0) AS pend_paise,
+           COALESCE(w.lifetime_earned_paise, 0) AS earned_paise,
+           COALESCE(w.withdrawn_paise, 0) AS wd_paise,
            (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id) AS ref_count
          FROM users u
-         LEFT JOIN user_wallets w ON w.user_id = u.id
+         LEFT JOIN user_wallet_summaries w ON w.user_id = u.id
          ORDER BY u.created_at DESC
          LIMIT ? OFFSET ?`
       )
@@ -1367,7 +1367,7 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
     const recentUsers = await d1
       .prepare(
         `SELECT u.id, u.telegram_id, u.first_name, u.username, COALESCE(w.available_paise, 0) AS avail_paise
-         FROM users u LEFT JOIN user_wallets w ON w.user_id = u.id
+         FROM users u LEFT JOIN user_wallet_summaries w ON w.user_id = u.id
          ORDER BY u.created_at DESC LIMIT 6`
       )
       .all();
@@ -2285,7 +2285,7 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
              COALESCE(SUM(pending_paise), 0) AS total_pend_paise,
              COALESCE(SUM(lifetime_earned_paise), 0) AS total_earned_paise,
              COALESCE(SUM(withdrawn_paise), 0) AS total_withdrawn_paise
-           FROM user_wallets`
+           FROM user_wallet_summaries`
         )
         .first(),
       d1
@@ -2367,11 +2367,10 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
           `UPDATE users
            SET account_status = 'ACTIVE', risk_tier = 'LOW', risk_score = 10,
                device_verified = 1, device_binding_status = 'BOUND_PRIMARY',
-               device_verified_at = COALESCE(device_verified_at, ?),
                restriction_reason = NULL, updated_at = ?
            WHERE id = ?`
         )
-        .bind(nowIso, nowIso, targetUserId)
+        .bind(nowIso, targetUserId)
         .run();
       if (cbId) await answerTelegramCallbackQuery(botToken, cbId, '✅ User device verified & account restored');
     }
@@ -6528,17 +6527,25 @@ export default {
           d1
             .prepare(
               `INSERT OR IGNORE INTO ledger_accounts (
-                 id, account_code, account_type, owner_user_id, currency, normal_side, balance_paise, is_system_account, created_at
-               ) VALUES ('sys_acct_treasury', 'SYS:TREASURY_VAULT', 'SYSTEM_TREASURY', NULL, 'INR', 'DEBIT', 0, 1, ?)`
+                 id, account_code, user_id, account_category, account_type, owner_type, owner_id,
+                 currency, normal_balance_side, total_debits_paise, total_credits_paise,
+                 current_balance_paise, version, status, created_at, updated_at
+               ) VALUES (
+                 'sys_acct_treasury', 'SYS:TREASURY:INR', NULL, 'SYSTEM_TREASURY_ASSET', 'PLATFORM_TREASURY',
+                 'SYSTEM', 'CASHVIBE_CORE', 'INR', 'CREDIT', 0, 0, 0, 1, 'ACTIVE', ?, ?
+               )`
             )
-            .bind(nowIso),
+            .bind(nowIso, nowIso),
           d1
             .prepare(
               `INSERT OR IGNORE INTO advertisers (
-                 id, company_name, contact_telegram, escrow_account_id, status, created_at
-               ) VALUES ('adv_cashvibe_internal', 'CashVibe Official Campaigns', '@CashVibeofficialbot', 'sys_acct_treasury', 'ACTIVE', ?)`
+                 id, company_name, contact_email, telegram_handle, escrow_account_id, status, created_at
+               ) VALUES (
+                 'adv_cashvibe_internal', 'CashVibe Official Internal Campaigns', ?, '@CashVibeofficialbot',
+                 'sys_acct_treasury', 'ACTIVE', ?
+               )`
             )
-            .bind(nowIso),
+            .bind(SUPER_OWNER_LOGIN_ID, nowIso),
           d1
             .prepare(
               `INSERT OR IGNORE INTO users (

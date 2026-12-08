@@ -3302,15 +3302,23 @@ apiRouter.post('/admin/tasks', requireAdminPermission('tasks.manage'), (req, res
     // Guarantee parent foreign-key records exist before inserting task
     db.prepare(`
       INSERT OR IGNORE INTO ledger_accounts (
-        id, account_code, account_type, owner_user_id, currency, normal_side, balance_paise, is_system_account, created_at
-      ) VALUES ('sys_acct_treasury', 'SYS:TREASURY_VAULT', 'SYSTEM_TREASURY', NULL, 'INR', 'DEBIT', 0, 1, ?)
-    `).run(nowIso);
+        id, account_code, user_id, account_category, account_type, owner_type, owner_id,
+        currency, normal_balance_side, total_debits_paise, total_credits_paise,
+        current_balance_paise, version, status, created_at, updated_at
+      ) VALUES (
+        'sys_acct_treasury', 'SYS:TREASURY:INR', NULL, 'SYSTEM_TREASURY_ASSET', 'PLATFORM_TREASURY',
+        'SYSTEM', 'CASHVIBE_CORE', 'INR', 'CREDIT', 0, 0, 0, 1, 'ACTIVE', ?, ?
+      )
+    `).run(nowIso, nowIso);
 
     db.prepare(`
       INSERT OR IGNORE INTO advertisers (
-        id, company_name, contact_telegram, escrow_account_id, status, created_at
-      ) VALUES ('adv_cashvibe_internal', 'CashVibe Official Campaigns', '@CashVibeofficialbot', 'sys_acct_treasury', 'ACTIVE', ?)
-    `).run(nowIso);
+        id, company_name, contact_email, telegram_handle, escrow_account_id, status, created_at
+      ) VALUES (
+        'adv_cashvibe_internal', 'CashVibe Official Internal Campaigns', ?, '@CashVibeofficialbot',
+        'sys_acct_treasury', 'ACTIVE', ?
+      )
+    `).run(SUPER_OWNER_LOGIN_ID, nowIso);
 
     const extLinks = clean.externalUrl ? [{ label: 'Open Task Link', url: clean.externalUrl }] : [];
     const stepImages = clean.cleanSteps.map((s) => s.imageUrl).filter(Boolean);
