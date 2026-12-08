@@ -929,6 +929,23 @@ INSERT OR IGNORE INTO ledger_accounts (
     ('sys_acct_reward_expense', 'SYS:REWARD_EXPENSE:INR', NULL, 'SYSTEM_REWARD_EXPENSE', 'PLATFORM_REWARD_EXPENSE', 'SYSTEM', 'CASHVIBE_CORE', 'INR', 'DEBIT', 0, 0, 0, 1, 'ACTIVE'),
     ('sys_acct_fee_revenue', 'SYS:FEE_REVENUE:INR', NULL, 'SYSTEM_FEE_REVENUE', 'PLATFORM_FEE_REVENUE', 'SYSTEM', 'CASHVIBE_CORE', 'INR', 'CREDIT', 0, 0, 0, 1, 'ACTIVE');
 
+-- 5.3b Canonical Internal Advertiser (Prevents FOREIGN KEY constraint failure on tasks.advertiser_id)
+INSERT OR IGNORE INTO advertisers (
+    id,
+    company_name,
+    contact_email,
+    telegram_handle,
+    escrow_account_id,
+    status
+) VALUES (
+    'adv_cashvibe_internal',
+    'CashVibe Official Internal Campaigns',
+    'cashbibe@334356',
+    '@CashVibeofficialbot',
+    'sys_acct_treasury',
+    'ACTIVE'
+);
+
 -- 5.4 Daily Check-In 7-Day Reward Ladder
 INSERT OR IGNORE INTO reward_rules (rule_key, rule_type, config_json, is_active, updated_by_admin_id)
 VALUES (

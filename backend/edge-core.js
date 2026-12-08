@@ -27,14 +27,38 @@ export const OFFICIAL_TELEGRAM_LINKS = {
 
 export const PERSISTENT_BOT_REPLY_KEYBOARD = {
   keyboard: [
-    [{ text: '🚀 Open CashVibe App' }],
-    [{ text: '💰 Wallet & Balance' }, { text: '🎁 Daily Bonus' }],
-    [{ text: '👥 Refer & Earn' }, { text: '📊 My Statistics' }],
-    [{ text: '📖 Rules & How It Works' }, { text: '💬 Support & Help' }]
+    [{ text: '🚀 Open CashVibe App', style: 'success' }],
+    [{ text: '💰 Wallet & Balance', style: 'primary' }, { text: '🎁 Daily Bonus', style: 'success' }],
+    [{ text: '👥 Refer & Earn', style: 'success' }, { text: '📊 My Statistics', style: 'primary' }],
+    [{ text: '📖 Rules & How It Works', style: 'primary' }, { text: '💬 Support & Help', style: 'primary' }]
   ],
   resize_keyboard: true,
   is_persistent: true
 };
+
+export const ADMIN_BOT_REPLY_KEYBOARD = {
+  keyboard: [
+    [{ text: '📸 Pending Proofs & Payouts', style: 'success' }, { text: '👥 Users List', style: 'primary' }],
+    [{ text: '💳 Manage User Balance', style: 'success' }, { text: '📊 Live D1 Statistics', style: 'primary' }],
+    [{ text: '📢 Broadcast', style: 'primary' }, { text: '👮 Add / Remove Admin', style: 'danger' }],
+    [{ text: '🛡️ Device Security & Reset', style: 'primary' }, { text: '⚙️ Force Channels & Settings', style: 'primary' }],
+    [{ text: '🚀 Open CashVibe App', style: 'success' }, { text: '⬅️ Exit Admin Menu', style: 'danger' }]
+  ],
+  resize_keyboard: true,
+  is_persistent: true
+};
+
+export function getPersistentBotReplyKeyboard(isAdmin = false) {
+  if (!isAdmin) return PERSISTENT_BOT_REPLY_KEYBOARD;
+  return {
+    keyboard: [
+      ...PERSISTENT_BOT_REPLY_KEYBOARD.keyboard,
+      [{ text: '🛡️ Admin Panel', style: 'danger' }]
+    ],
+    resize_keyboard: true,
+    is_persistent: true
+  };
+}
 
 // ============================================================================
 // CANONICAL PRODUCTION SCHEMA SPECIFICATION (31 TABLES, 28 INDEXES, 8 TRIGGERS)

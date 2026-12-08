@@ -3297,6 +3297,20 @@ apiRouter.post('/admin/tasks', requireAdminPermission('tasks.manage'), (req, res
     const clean = validateAndSanitizeTaskPayload(req.body);
     const taskId = `task_${crypto.randomBytes(5).toString('hex')}`;
     const now = Date.now();
+    const nowIso = new Date().toISOString();
+
+    // Guarantee parent foreign-key records exist before inserting task
+    db.prepare(`
+      INSERT OR IGNORE INTO ledger_accounts (
+        id, account_code, account_type, owner_user_id, currency, normal_side, balance_paise, is_system_account, created_at
+      ) VALUES ('sys_acct_treasury', 'SYS:TREASURY_VAULT', 'SYSTEM_TREASURY', NULL, 'INR', 'DEBIT', 0, 1, ?)
+    `).run(nowIso);
+
+    db.prepare(`
+      INSERT OR IGNORE INTO advertisers (
+        id, company_name, contact_telegram, escrow_account_id, status, created_at
+      ) VALUES ('adv_cashvibe_internal', 'CashVibe Official Campaigns', '@CashVibeofficialbot', 'sys_acct_treasury', 'ACTIVE', ?)
+    `).run(nowIso);
 
     const extLinks = clean.externalUrl ? [{ label: 'Open Task Link', url: clean.externalUrl }] : [];
     const stepImages = clean.cleanSteps.map((s) => s.imageUrl).filter(Boolean);
@@ -3312,7 +3326,7 @@ apiRouter.post('/admin/tasks', requireAdminPermission('tasks.manage'), (req, res
         tutorial_video_url, external_links_json, is_featured, sort_priority,
         scheduled_start_at, expires_at, status, created_at, updated_at
       ) VALUES (
-        ?, NULL, ?, ?, ?, ?,
+        ?, 'adv_cashvibe_internal', ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, 0, 0,
         ?, 0, ?, 1,

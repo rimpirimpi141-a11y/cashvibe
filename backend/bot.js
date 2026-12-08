@@ -8,14 +8,17 @@
  * - Permanent Super Owner (8670903515) & Admin RBAC commands
  */
 
-import { Bot, InlineKeyboard, webhookCallback } from 'grammy';
+import { Bot, webhookCallback } from 'grammy';
 import crypto from 'node:crypto';
 import {
   getDb,
   OFFICIAL_TELEGRAM_LINKS,
   SUPER_OWNER_TELEGRAM_ID,
+  SUPER_OWNER_LOGIN_ID,
   MINI_APP_DIRECT_LINK,
-  PERSISTENT_BOT_REPLY_KEYBOARD
+  PERSISTENT_BOT_REPLY_KEYBOARD,
+  ADMIN_BOT_REPLY_KEYBOARD,
+  getPersistentBotReplyKeyboard
 } from './db.js';
 import {
   ensureUserLedgerAccounts,
@@ -28,6 +31,24 @@ function getTodayIstString() {
   const now = new Date();
   const istMs = now.getTime() + 5.5 * 3600 * 1000;
   return new Date(istMs).toISOString().slice(0, 10);
+}
+
+function formatIstDateTime(isoOrDate) {
+  if (!isoOrDate) return 'N/A';
+  try {
+    const d = new Date(isoOrDate);
+    if (Number.isNaN(d.getTime())) return String(isoOrDate);
+    const istMs = d.getTime() + 5.5 * 3600 * 1000;
+    const ist = new Date(istMs);
+    const yyyy = ist.getUTCFullYear();
+    const mm = String(ist.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(ist.getUTCDate()).padStart(2, '0');
+    const hh = String(ist.getUTCHours()).padStart(2, '0');
+    const min = String(ist.getUTCMinutes()).padStart(2, '0');
+    return `${dd}-${mm}-${yyyy} ${hh}:${min} IST`;
+  } catch {
+    return String(isoOrDate);
+  }
 }
 
 export function countEligibleSuccessfulReferrals(db, userId) {
@@ -213,6 +234,13 @@ export function processCashVibeBotInteraction(
 
   const wallet = reconcileUserWalletSummarySync(db, user.id);
 
+  const superAdminId = String(process.env.SUPER_ADMIN_ID || SUPER_OWNER_TELEGRAM_ID).trim();
+  const isTelegramSuperOwner = String(telegramId) === superAdminId || String(telegramId) === String(SUPER_OWNER_TELEGRAM_ID);
+  const adminRow = db
+    .prepare("SELECT id, username, role_name, is_super_owner FROM admin_users WHERE telegram_id = ? AND status = 'ACTIVE'")
+    .get(String(telegramId));
+  const isBotAdmin = Boolean(isTelegramSuperOwner || adminRow);
+
   const qualifiedRefRow = db
     .prepare(`
       SELECT COUNT(*) as cnt
@@ -247,12 +275,80 @@ export function processCashVibeBotInteraction(
         `Both *${mandatoryUpdatesChannel}* and *${mandatoryDiscussionGroup}* are verified for your account.\n\n` +
         `• 💰 *Available Balance*: \`${formatPaiseToRupees(wallet.available_paise)}\`\n` +
         `• 🛡️ *Device Status*: ${user.device_verified ? '✅ Bound & Verified' : '⚠️ Verification Required Inside Mini App'}\n\n` +
-        `Tap *🚀 Launch CashVibe Mini App* below or use the persistent bottom menu to start earning!`,
+        `Tap *🚀 Launch CashVibe Mini App* below or use the colourful bottom menu to start earning!`,
       inlineButtons: [
-        [{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink }],
-        [{ text: '🎁 Claim Daily Bonus', callbackData: '/bonus' }, { text: '💰 Wallet & Balance', callbackData: '/balance' }]
+        [{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink, style: 'success' }],
+        [
+          { text: '🎁 Claim Daily Bonus', callbackData: '/bonus', style: 'primary' },
+          { text: '💰 Wallet & Balance', callbackData: '/balance', style: 'primary' }
+        ]
       ],
-      attachPersistentKeyboard: true
+      attachPersistentKeyboard: true,
+      isAdmin: isBotAdmin
+    };
+  }
+
+  // Handle In-Bot Admin Panel Paginated Users List (`cb:adm:users:<page>`)
+  if (rawInput.startsWith('cb:adm:users:') || rawInput.includes('Users List (Paginated)')) {
+    if (!isBotAdmin) {
+      return {
+        text: `⛔ *Unauthorized Access*\n\nThis action is restricted to the CashVibe Super Owner (\`${superAdminId}\`) and authorized admins.`,
+        inlineButtons: [[{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink, style: 'success' }]],
+        attachPersistentKeyboard: true,
+        isAdmin: false
+      };
+    }
+    const page = Math.max(1, Number(rawInput.split(':')[3] || 1));
+    const pageSize = 10;
+    const totalUsers = Number(db.prepare('SELECT COUNT(*) as cnt FROM users').get().cnt || 0);
+    const totalPages = Math.max(1, Math.ceil(totalUsers / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const safeOffset = (safePage - 1) * pageSize;
+
+    const rows = db
+      .prepare(`
+        SELECT u.*,
+               COALESCE(w.available_paise, 0) AS avail_paise,
+               COALESCE(w.lifetime_earned_paise, 0) AS earned_paise,
+               COALESCE(w.withdrawn_paise, 0) AS wd_paise,
+               (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id) AS ref_count
+        FROM users u
+        LEFT JOIN user_wallet_summaries w ON w.user_id = u.id
+        ORDER BY u.created_at DESC
+        LIMIT ? OFFSET ?
+      `)
+      .all(pageSize, safeOffset);
+
+    const lines = rows.map((u, idx) => {
+      const rank = safeOffset + idx + 1;
+      const uname = u.username ? `@${u.username}` : 'no_username';
+      const devBadge = u.device_verified ? '✅ Verified' : '⚠️ Unverified';
+      return (
+        `*${rank}. ${u.first_name || 'Earner'}* (${uname})\n` +
+        `   ├ 🆔 \`${u.telegram_id}\` | 🛡️ ${devBadge}\n` +
+        `   ├ 💰 Bal: \`${formatPaiseToRupees(u.avail_paise)}\` | Earned: \`${formatPaiseToRupees(u.earned_paise)}\`\n` +
+        `   └ 👥 Refs: *${u.ref_count || 0}* | 🕒 Joined: ${formatIstDateTime(u.created_at)}`
+      );
+    });
+
+    const navRow = [];
+    if (safePage > 1) navRow.push({ text: `⬅️ Prev (${safePage - 1})`, callbackData: `cb:adm:users:${safePage - 1}`, style: 'primary' });
+    navRow.push({ text: `🔄 Refresh (${safePage}/${totalPages})`, callbackData: `cb:adm:users:${safePage}`, style: 'success' });
+    if (safePage < totalPages) navRow.push({ text: `➡️ Next (${safePage + 1})`, callbackData: `cb:adm:users:${safePage + 1}`, style: 'primary' });
+
+    return {
+      text:
+        `👥 *CashVibe Registered Users (${totalUsers} Total)*\n` +
+        `📄 *Page ${safePage} of ${totalPages}*\n` +
+        `━━━━━━━━━━━━━━━━━━━━━━\n` +
+        (lines.length > 0 ? lines.join('\n\n') : '_No users registered yet._'),
+      inlineButtons: [
+        navRow,
+        [{ text: '🛡️ Back to In-Bot Admin Home', callbackData: '/admin', style: 'danger' }]
+      ],
+      attachPersistentKeyboard: false,
+      useAdminReplyKeyboard: true,
+      isAdmin: true
     };
   }
 
@@ -272,10 +368,8 @@ export function processCashVibeBotInteraction(
     cmd = '/rules';
   } else if (rawInput.includes('Support & Help') || rawInput.includes('Support Group') || rawInput === '💬') {
     cmd = '/support';
-  } else if (rawInput.includes('Account Info') || rawInput === '👤') {
-    cmd = '/account';
-  } else if (rawInput.includes('Update Channel') || rawInput === '📢') {
-    cmd = '/updates';
+  } else if (rawInput.includes('🛡️ Admin Panel') || rawInput === 'cb:adm:home') {
+    cmd = '/admin';
   }
 
   switch (cmd) {
@@ -287,11 +381,12 @@ export function processCashVibeBotInteraction(
           `• 💰 *Available Balance*: \`${formatPaiseToRupees(wallet.available_paise)}\`\n` +
           `• ⏳ *Pending Balance*: \`${formatPaiseToRupees(wallet.pending_paise)}\`\n` +
           `• 🛡️ *Device Security*: ${user.device_verified ? '✅ Verified Primary Device' : '⚠️ Verify Device on First Open'}\n\n` +
-          `Tap the button below to open CashVibe directly inside Telegram:\n${miniAppDirectLink}`,
+          `Tap the green button below to open CashVibe directly inside Telegram:\n${miniAppDirectLink}`,
         inlineButtons: [
-          [{ text: '🚀 Open CashVibe Mini App', url: miniAppDirectLink }]
+          [{ text: '🚀 Open CashVibe Mini App', url: miniAppDirectLink, style: 'success' }]
         ],
-        attachPersistentKeyboard: true
+        attachPersistentKeyboard: true,
+        isAdmin: isBotAdmin
       };
     }
 
@@ -310,9 +405,10 @@ export function processCashVibeBotInteraction(
           `• *Total Withdrawn*: \`${formatPaiseToRupees(wallet.withdrawn_paise)}\`` +
           eligibilityLine,
         inlineButtons: [
-          [{ text: '💸 Open Wallet & Withdraw in Mini App', url: miniAppDirectLink }]
+          [{ text: '💸 Open Wallet & Withdraw in Mini App', url: miniAppDirectLink, style: 'success' }]
         ],
-        attachPersistentKeyboard: true
+        attachPersistentKeyboard: true,
+        isAdmin: isBotAdmin
       };
     }
 
@@ -323,11 +419,12 @@ export function processCashVibeBotInteraction(
             `🔒 *Community Verification Required*\n\n` +
             `Please join both our Official Update Channel (${mandatoryUpdatesChannel}) and Support Group (${mandatoryDiscussionGroup}) before claiming your Daily Bonus:`,
           inlineButtons: [
-            [{ text: `📢 Join ${mandatoryUpdatesChannel}`, url: updatesChannelUrl }],
-            [{ text: `💬 Join ${mandatoryDiscussionGroup}`, url: supportGroupUrl }],
-            [{ text: '✅ I Have Joined Both — Verify Now', callbackData: 'cb:verify_force_join' }]
+            [{ text: `📢 Join ${mandatoryUpdatesChannel}`, url: updatesChannelUrl, style: 'primary' }],
+            [{ text: `💬 Join ${mandatoryDiscussionGroup}`, url: supportGroupUrl, style: 'primary' }],
+            [{ text: '✅ I Have Joined Both — Verify Now', callbackData: 'cb:verify_force_join', style: 'success' }]
           ],
-          attachPersistentKeyboard: true
+          attachPersistentKeyboard: true,
+          isAdmin: isBotAdmin
         };
       }
 
@@ -338,10 +435,11 @@ export function processCashVibeBotInteraction(
             `CashVibe enforces a strict *One-Account-Per-Registered-Device* policy. Another primary account is already registered on your device, so new reward claims are paused on this account.\n\n` +
             `Your existing balance (\`${formatPaiseToRupees(wallet.available_paise)}\`) is safely preserved.`,
           inlineButtons: [
-            [{ text: '🛡️ Open Profile in Mini App', url: miniAppDirectLink }],
-            [{ text: '💬 Contact Support Group', url: supportGroupUrl }]
+            [{ text: '🛡️ Open Profile in Mini App', url: miniAppDirectLink, style: 'primary' }],
+            [{ text: '💬 Contact Support Group', url: supportGroupUrl, style: 'danger' }]
           ],
-          attachPersistentKeyboard: true
+          attachPersistentKeyboard: true,
+          isAdmin: isBotAdmin
         };
       }
 
@@ -351,17 +449,19 @@ export function processCashVibeBotInteraction(
             `🛡️ *Device Verification Required*\n\n` +
             `To protect real earners under our *1-Account-Per-Device* policy, please open the CashVibe Mini App once and tap *Verify & Bind This Device* before claiming daily bonuses.`,
           inlineButtons: [
-            [{ text: '🛡️ Open Mini App & Verify Device', url: miniAppDirectLink }]
+            [{ text: '🛡️ Open Mini App & Verify Device', url: miniAppDirectLink, style: 'success' }]
           ],
-          attachPersistentKeyboard: true
+          attachPersistentKeyboard: true,
+          isAdmin: isBotAdmin
         };
       }
 
       if (platformConfig.checkinEnabled === false) {
         return {
           text: `ℹ️ *Daily Check-in Currently Paused*\n\nDaily check-in rewards are temporarily paused by the administrator. Explore live tasks inside the Mini App!`,
-          inlineButtons: [[{ text: '🚀 Explore Live Tasks', url: miniAppDirectLink }]],
-          attachPersistentKeyboard: true
+          inlineButtons: [[{ text: '🚀 Explore Live Tasks', url: miniAppDirectLink, style: 'success' }]],
+          attachPersistentKeyboard: true,
+          isAdmin: isBotAdmin
         };
       }
 
@@ -383,8 +483,9 @@ export function processCashVibeBotInteraction(
             `• *Current Streak*: *${user.checkin_streak_days || 1} Days*\n` +
             `• *Synced Available Balance*: \`${formatPaiseToRupees(wallet.available_paise)}\`\n\n` +
             `Open the CashVibe Mini App to play *Free Daily Spin* & *Scratch Cards*!`,
-          inlineButtons: [[{ text: '🎡 Play Spin & Scratch inside App', url: miniAppDirectLink }]],
-          attachPersistentKeyboard: true
+          inlineButtons: [[{ text: '🎡 Play Spin & Scratch inside App', url: miniAppDirectLink, style: 'success' }]],
+          attachPersistentKeyboard: true,
+          isAdmin: isBotAdmin
         };
       }
 
@@ -449,8 +550,9 @@ export function processCashVibeBotInteraction(
           `• *New Available Balance*: \`${formatPaiseToRupees(updatedWallet.available_paise)}\`\n` +
           `• *Current Streak*: *${nextStreak} Days*\n\n` +
           `Your updated balance is immediately synced with the CashVibe Mini App!`,
-        inlineButtons: [[{ text: '🚀 Open CashVibe Mini App', url: miniAppDirectLink }]],
-        attachPersistentKeyboard: true
+        inlineButtons: [[{ text: '🚀 Open CashVibe Mini App', url: miniAppDirectLink, style: 'success' }]],
+        attachPersistentKeyboard: true,
+        isAdmin: isBotAdmin
       };
     }
 
@@ -478,9 +580,10 @@ export function processCashVibeBotInteraction(
           `• Eligible Referrals: *${qualifiedReferralsCount} / ${minReferralsRequired} required for withdrawal*\n` +
           `• Total Referral Earnings: *${formatPaiseToRupees(refStats.total_earned_paise || 0)}*`,
         inlineButtons: [
-          [{ text: '📊 Open Referral Center in Mini App', url: miniAppDirectLink }]
+          [{ text: '📊 Open Referral Center in Mini App', url: miniAppDirectLink, style: 'primary' }]
         ],
-        attachPersistentKeyboard: true
+        attachPersistentKeyboard: true,
+        isAdmin: isBotAdmin
       };
     }
 
@@ -507,9 +610,10 @@ export function processCashVibeBotInteraction(
           `• *Daily Streak*: *${user.checkin_streak_days || 0} Days*\n` +
           `• *Eligible Referrals*: *${qualifiedReferralsCount} / ${minReferralsRequired}*`,
         inlineButtons: [
-          [{ text: '🚀 Open CashVibe Mini App', url: miniAppDirectLink }]
+          [{ text: '🚀 Open CashVibe Mini App', url: miniAppDirectLink, style: 'success' }]
         ],
-        attachPersistentKeyboard: true
+        attachPersistentKeyboard: true,
+        isAdmin: isBotAdmin
       };
     }
 
@@ -522,9 +626,10 @@ export function processCashVibeBotInteraction(
           `3️⃣ *Complete Tasks & Upload Proof*: Open any live campaign in the Mini App, follow the steps, and upload a screenshot directly from your phone.\n` +
           `4️⃣ *Instant UPI Withdrawals*: Minimum withdrawal is *${formatPaiseToRupees(platformConfig.minWithdrawalPaise || 10000)}* and requires at least *${minReferralsRequired} successful referrals* on unique devices.`,
         inlineButtons: [
-          [{ text: '🚀 Open CashVibe Mini App', url: miniAppDirectLink }]
+          [{ text: '🚀 Open CashVibe Mini App', url: miniAppDirectLink, style: 'success' }]
         ],
-        attachPersistentKeyboard: true
+        attachPersistentKeyboard: true,
+        isAdmin: isBotAdmin
       };
     }
 
@@ -537,26 +642,22 @@ export function processCashVibeBotInteraction(
           `• *Official Updates Channel*: ${mandatoryUpdatesChannel}\n` +
           `• *Direct Mini App*: ${miniAppDirectLink}`,
         inlineButtons: [
-          [{ text: '💬 Join Support Group (@Cashvibehelp)', url: supportGroupUrl }],
-          [{ text: '📢 Join Updates Channel (@cashvibeUpdates)', url: updatesChannelUrl }],
-          [{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink }]
+          [{ text: '💬 Join Support Group (@Cashvibehelp)', url: supportGroupUrl, style: 'danger' }],
+          [{ text: '📢 Join Updates Channel (@cashvibeUpdates)', url: updatesChannelUrl, style: 'primary' }],
+          [{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink, style: 'success' }]
         ],
-        attachPersistentKeyboard: true
+        attachPersistentKeyboard: true,
+        isAdmin: isBotAdmin
       };
     }
 
     case '/admin': {
-      const superAdminId = String(process.env.SUPER_ADMIN_ID || SUPER_OWNER_TELEGRAM_ID).trim();
-      const isTelegramSuperOwner = String(telegramId) === superAdminId;
-      const adminRow = db
-        .prepare("SELECT id, username, role_name, is_super_owner FROM admin_users WHERE telegram_id = ? AND status = 'ACTIVE'")
-        .get(String(telegramId));
-
-      if (!isTelegramSuperOwner && !adminRow) {
+      if (!isBotAdmin) {
         return {
           text: `⛔ *Unauthorized Access*\n\nThis command is restricted to the CashVibe Super Owner (\`${superAdminId}\`) and authorized platform administrators.`,
-          inlineButtons: [[{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink }]],
-          attachPersistentKeyboard: true
+          inlineButtons: [[{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink, style: 'success' }]],
+          attachPersistentKeyboard: true,
+          isAdmin: false
         };
       }
 
@@ -568,16 +669,37 @@ export function processCashVibeBotInteraction(
 
       return {
         text:
-          `🛡️ *CashVibe Admin Bot Gateway*\n\n` +
+          `🛡️ *CashVibe In-Bot Admin Control Panel*\n` +
+          `━━━━━━━━━━━━━━━━━━━━━━\n` +
           `• *Your Admin Role*: \`${roleBadge}\`\n` +
           `• *Super Owner Telegram ID*: \`${superAdminId}\`\n` +
+          `• *Admin Login Identifier*: \`${SUPER_OWNER_LOGIN_ID}\`\n` +
           `• *Total Registered Users*: *${totalUsers}*\n` +
           `• *Restricted Duplicate-Device Accounts*: *${restrictedUsers}*\n` +
           `• *Pending Proof Submissions*: *${pendingSubs}*\n` +
-          `• *Pending UPI Withdrawals*: *${pendingWds}*\n` +
-          `• *Maintenance Mode*: *${platformConfig.maintenanceMode ? 'ENABLED' : 'OFF (Live)'}*`,
-        inlineButtons: [[{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink }]],
-        attachPersistentKeyboard: true
+          `• *Pending UPI Withdrawals*: *${pendingWds}*\n\n` +
+          `Select any module from the colourful buttons below:`,
+        inlineButtons: [
+          [
+            { text: '👥 Users List (Paginated)', callbackData: 'cb:adm:users:1', style: 'primary' },
+            { text: '💰 Manage User Balance', callbackData: 'cb:adm:balance', style: 'success' }
+          ],
+          [
+            { text: '📸 Pending Proofs & Payouts', callbackData: 'cb:adm:pending:0', style: 'primary' },
+            { text: '📊 Live D1 Statistics', callbackData: 'cb:adm:stats', style: 'primary' }
+          ],
+          [
+            { text: '📢 Broadcast Message', callbackData: 'cb:adm:broadcast', style: 'primary' },
+            { text: '🛡️ Device & Force Channels', callbackData: 'cb:adm:devices:1', style: 'primary' }
+          ],
+          [
+            { text: '👑 Add / Remove Admin', callbackData: 'cb:adm:admins', style: 'danger' },
+            { text: '🚀 Launch Mini App', url: miniAppDirectLink, style: 'success' }
+          ]
+        ],
+        attachPersistentKeyboard: true,
+        useAdminReplyKeyboard: true,
+        isAdmin: true
       };
     }
 
@@ -592,29 +714,62 @@ export function processCashVibeBotInteraction(
         `• 👥 *Eligible Referrals*: *${qualifiedReferralsCount} / ${minReferralsRequired} required for withdrawal*\n` +
         `• 🛡️ *Device Security*: ${user.device_verified ? '✅ Verified' : '⚠️ Verify on First App Open'}\n\n` +
         (isChannelVerified
-          ? `Use the *bottom menu buttons* anytime or tap below to launch the CashVibe Mini App:`
+          ? `Use the *colourful bottom menu buttons* anytime or tap below to launch the CashVibe Mini App:`
           : `⚠️ *Step 1*: Join our mandatory Updates Channel (${mandatoryUpdatesChannel}) and Support Group (${mandatoryDiscussionGroup}), then tap *Verify* or open the Mini App below:`);
 
       const inlineButtons = isChannelVerified
         ? [
-            [{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink }],
-            [{ text: '💰 Wallet & Balance', callbackData: '/balance' }, { text: '🎁 Daily Bonus', callbackData: '/bonus' }],
-            [{ text: '📢 Updates Channel', url: updatesChannelUrl }, { text: '💬 Support Group', url: supportGroupUrl }]
+            [{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink, style: 'success' }],
+            [
+              { text: '💰 Wallet & Balance', callbackData: '/balance', style: 'primary' },
+              { text: '🎁 Daily Bonus', callbackData: '/bonus', style: 'primary' }
+            ],
+            [
+              { text: '📢 Updates Channel', url: updatesChannelUrl, style: 'primary' },
+              { text: '💬 Support Group', url: supportGroupUrl, style: 'danger' }
+            ],
+            ...(isBotAdmin
+              ? [[{ text: '🛡️ Open In-Bot Admin Control Panel', callbackData: '/admin', style: 'danger' }]]
+              : [])
           ]
         : [
-            [{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink }],
-            [{ text: `📢 Join ${mandatoryUpdatesChannel}`, url: updatesChannelUrl }],
-            [{ text: `💬 Join ${mandatoryDiscussionGroup}`, url: supportGroupUrl }],
-            [{ text: '✅ I Have Joined Both — Verify Now', callbackData: 'cb:verify_force_join' }]
+            [{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink, style: 'success' }],
+            [{ text: `📢 Join ${mandatoryUpdatesChannel}`, url: updatesChannelUrl, style: 'primary' }],
+            [{ text: `💬 Join ${mandatoryDiscussionGroup}`, url: supportGroupUrl, style: 'primary' }],
+            [{ text: '✅ I Have Joined Both — Verify Now', callbackData: 'cb:verify_force_join', style: 'success' }],
+            ...(isBotAdmin
+              ? [[{ text: '🛡️ Open In-Bot Admin Control Panel', callbackData: '/admin', style: 'danger' }]]
+              : [])
           ];
 
       return {
         text: welcomeText,
         inlineButtons,
-        attachPersistentKeyboard: true
+        attachPersistentKeyboard: true,
+        isAdmin: isBotAdmin
       };
     }
   }
+}
+
+function buildStyledInlineKeyboardMarkup(rows, appUrl) {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const inline_keyboard = [];
+  for (const row of rows) {
+    const mappedRow = [];
+    for (const btn of row) {
+      const styleProps = btn.style ? { style: btn.style } : {};
+      if (btn.url) {
+        mappedRow.push({ text: btn.text, url: btn.url, ...styleProps });
+      } else if (btn.action?.startsWith('OPEN_MINI_APP')) {
+        mappedRow.push({ text: btn.text, url: appUrl, style: btn.style || 'success' });
+      } else if (btn.callbackData || btn.callback_data) {
+        mappedRow.push({ text: btn.text, callback_data: btn.callbackData || btn.callback_data, ...styleProps });
+      }
+    }
+    if (mappedRow.length > 0) inline_keyboard.push(mappedRow);
+  }
+  return inline_keyboard.length > 0 ? { inline_keyboard } : null;
 }
 
 export function createCashVibeGrammyBot(token, db, appUrl = MINI_APP_DIRECT_LINK) {
@@ -631,42 +786,26 @@ export function createCashVibeGrammyBot(token, db, appUrl = MINI_APP_DIRECT_LINK
       startPayload
     });
 
-    const inlineKb = new InlineKeyboard();
-    let hasInline = false;
-    if (response.inlineButtons) {
-      for (const row of response.inlineButtons) {
-        for (const btn of row) {
-          if (btn.url) {
-            inlineKb.url(btn.text, btn.url);
-            hasInline = true;
-          } else if (btn.action?.startsWith('OPEN_MINI_APP')) {
-            inlineKb.url(btn.text, appUrl);
-            hasInline = true;
-          } else if (btn.callbackData) {
-            inlineKb.text(btn.text, btn.callbackData);
-            hasInline = true;
-          }
-        }
-        inlineKb.row();
-      }
-    }
+    const inlineMarkup = buildStyledInlineKeyboardMarkup(response.inlineButtons, appUrl);
+    const replyKb = response.useAdminReplyKeyboard
+      ? ADMIN_BOT_REPLY_KEYBOARD
+      : getPersistentBotReplyKeyboard(Boolean(response.isAdmin));
 
-    // Always dock the persistent bottom reply keyboard on /start or when requested
     if (text.startsWith('/start') || response.attachPersistentKeyboard) {
       await ctx.reply(response.text, {
         parse_mode: 'Markdown',
-        reply_markup: PERSISTENT_BOT_REPLY_KEYBOARD
+        reply_markup: replyKb
       });
-      if (hasInline) {
+      if (inlineMarkup) {
         await ctx.reply('👇 *Quick Actions & Mini App Launcher*:', {
           parse_mode: 'Markdown',
-          reply_markup: inlineKb
+          reply_markup: inlineMarkup
         });
       }
     } else {
       await ctx.reply(response.text, {
         parse_mode: 'Markdown',
-        reply_markup: hasInline ? inlineKb : PERSISTENT_BOT_REPLY_KEYBOARD
+        reply_markup: inlineMarkup || replyKb
       });
     }
   });
@@ -679,10 +818,15 @@ export function createCashVibeGrammyBot(token, db, appUrl = MINI_APP_DIRECT_LINK
       callbackData: ctx.callbackQuery.data
     });
 
+    const inlineMarkup = buildStyledInlineKeyboardMarkup(response.inlineButtons, appUrl);
+    const replyKb = response.useAdminReplyKeyboard
+      ? ADMIN_BOT_REPLY_KEYBOARD
+      : getPersistentBotReplyKeyboard(Boolean(response.isAdmin));
+
     await ctx.answerCallbackQuery();
     await ctx.reply(response.text, {
       parse_mode: 'Markdown',
-      reply_markup: PERSISTENT_BOT_REPLY_KEYBOARD
+      reply_markup: inlineMarkup || replyKb
     });
   });
 

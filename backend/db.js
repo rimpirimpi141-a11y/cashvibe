@@ -13,6 +13,8 @@ import {
   MINI_APP_DIRECT_LINK,
   OFFICIAL_TELEGRAM_LINKS,
   PERSISTENT_BOT_REPLY_KEYBOARD,
+  ADMIN_BOT_REPLY_KEYBOARD,
+  getPersistentBotReplyKeyboard,
   REQUIRED_SCHEMA_SPEC,
   REQUIRED_TRIGGERS,
   REQUIRED_INDEXES,
@@ -39,6 +41,8 @@ export {
   MINI_APP_DIRECT_LINK,
   OFFICIAL_TELEGRAM_LINKS,
   PERSISTENT_BOT_REPLY_KEYBOARD,
+  ADMIN_BOT_REPLY_KEYBOARD,
+  getPersistentBotReplyKeyboard,
   REQUIRED_SCHEMA_SPEC,
   REQUIRED_TRIGGERS,
   REQUIRED_INDEXES,
@@ -309,6 +313,24 @@ export function getDb() {
        )`
     ).run(SUPER_OWNER_LOGIN_ID, SUPER_OWNER_LOGIN_ID, SUPER_OWNER_TELEGRAM_ID);
   }
+
+  // Ensure canonical internal advertiser exists so tasks.advertiser_id FK never fails
+  db.prepare(
+    `INSERT OR IGNORE INTO ledger_accounts (
+       id, account_code, user_id, account_category, account_type, owner_type, owner_id,
+       currency, normal_balance_side, total_debits_paise, total_credits_paise, current_balance_paise, version, status
+     ) VALUES (
+       'sys_acct_treasury', 'SYS:TREASURY:INR', NULL, 'SYSTEM_TREASURY_ASSET', 'PLATFORM_TREASURY', 'SYSTEM', 'CASHVIBE_CORE',
+       'INR', 'CREDIT', 0, 0, 0, 1, 'ACTIVE'
+     )`
+  ).run();
+  db.prepare(
+    `INSERT OR IGNORE INTO advertisers (
+       id, company_name, contact_email, telegram_handle, escrow_account_id, status
+     ) VALUES (
+       'adv_cashvibe_internal', 'CashVibe Official Internal Campaigns', ?, '@CashVibeofficialbot', 'sys_acct_treasury', 'ACTIVE'
+     )`
+  ).run(SUPER_OWNER_LOGIN_ID);
 
   dbInstance = db;
   return dbInstance;
