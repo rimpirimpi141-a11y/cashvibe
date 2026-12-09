@@ -782,6 +782,10 @@ async function checkTelegramChatMembership(botToken, chatIdentifier, telegramUse
   return { isMember, status, error: null };
 }
 
+function stripTelegramMarkdownFormatting(text) {
+  return String(text || '').replace(/[*_`]/g, '');
+}
+
 async function sendTelegramApiMessage(botToken, payload) {
   const cleanToken = String(botToken || '').trim();
   if (!cleanToken) return null;
@@ -790,7 +794,21 @@ async function sendTelegramApiMessage(botToken, payload) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  return res.json().catch(() => null);
+  const json = await res.json().catch(() => null);
+  if ((!res.ok || !json?.ok) && payload?.parse_mode) {
+    const fallbackPayload = {
+      ...payload,
+      text: stripTelegramMarkdownFormatting(payload.text),
+    };
+    delete fallbackPayload.parse_mode;
+    const retryRes = await fetch(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(fallbackPayload),
+    });
+    return retryRes.json().catch(() => null);
+  }
+  return json;
 }
 
 async function sendTelegramApiPhoto(botToken, payload) {
@@ -801,7 +819,21 @@ async function sendTelegramApiPhoto(botToken, payload) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  return res.json().catch(() => null);
+  const json = await res.json().catch(() => null);
+  if ((!res.ok || !json?.ok) && payload?.parse_mode) {
+    const fallbackPayload = {
+      ...payload,
+      caption: payload.caption ? stripTelegramMarkdownFormatting(payload.caption) : undefined,
+    };
+    delete fallbackPayload.parse_mode;
+    const retryRes = await fetch(`https://api.telegram.org/bot${cleanToken}/sendPhoto`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(fallbackPayload),
+    });
+    return retryRes.json().catch(() => null);
+  }
+  return json;
 }
 
 async function answerTelegramCallbackQuery(botToken, callbackQueryId, text = '', showAlert = false) {
@@ -813,6 +845,58 @@ async function answerTelegramCallbackQuery(botToken, callbackQueryId, text = '',
     body: JSON.stringify({ callback_query_id: callbackQueryId, text, show_alert: showAlert }),
   });
   return res.json().catch(() => null);
+}
+
+// Fast in-memory + D1 cross-isolate deduplication guard to prevent duplicate/flooded bot replies
+const PROCESSED_TELEGRAM_UPDATES = new Map();
+
+function checkInMemoryTelegramDedup(key, ttlMs = 60000) {
+  if (!key) return false;
+  const now = Date.now();
+  const prev = PROCESSED_TELEGRAM_UPDATES.get(key);
+  if (prev && now - prev < ttlMs) {
+    return true;
+  }
+  PROCESSED_TELEGRAM_UPDATES.set(key, now);
+  if (PROCESSED_TELEGRAM_UPDATES.size > 2000) {
+    for (const [k, ts] of PROCESSED_TELEGRAM_UPDATES.entries()) {
+      if (now - ts > 120000) PROCESSED_TELEGRAM_UPDATES.delete(k);
+    }
+  }
+  return false;
+}
+
+async function claimD1TelegramUpdateLock(d1, update) {
+  const updateId = update?.update_id != null ? `upd:${update.update_id}` : null;
+  const cbId = update?.callback_query?.id ? `cb:${update.callback_query.id}` : null;
+  const fromId = update?.callback_query?.from?.id || update?.message?.from?.id || '';
+  const rawAction = String(update?.callback_query?.data || update?.message?.text || '').trim();
+  const tapBucket = fromId && rawAction ? `tap:${fromId}:${rawAction}:${Math.floor(Date.now() / 1800)}` : null;
+
+  if (updateId && checkInMemoryTelegramDedup(updateId, 120000)) return false;
+  if (cbId && checkInMemoryTelegramDedup(cbId, 120000)) return false;
+  if (tapBucket && checkInMemoryTelegramDedup(tapBucket, 1800)) return false;
+
+  const primaryLockKey = cbId ? `tg_lock:${cbId}` : updateId ? `tg_lock:${updateId}` : null;
+  if (primaryLockKey && d1) {
+    try {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const res = await d1
+        .prepare(
+          `INSERT OR IGNORE INTO system_settings (setting_key, setting_value_json, description, updated_at)
+           VALUES (?, ?, 'Telegram Webhook Idempotency Lock', ?)`
+        )
+        .bind(primaryLockKey, String(nowMs), nowIso)
+        .run();
+      if (res?.meta && Number(res.meta.changes) === 0) {
+        return false;
+      }
+    } catch {
+      // Non-fatal if table busy
+    }
+  }
+  return true;
 }
 
 function formatIstDateTime(isoOrDate) {
@@ -852,27 +936,39 @@ async function getD1AdminBotRecipientIds(d1, env) {
 
 async function notifyD1AdminsInTelegram(d1, env, { text, photoFileId = null, imageBuffer = null, mimeType = 'image/jpeg', inlineKeyboard = [] }) {
   const botToken = String(env?.TELEGRAM_BOT_TOKEN || '').trim();
-  if (!botToken) return;
+  if (!botToken) return { capturedFileId: null, capturedChatId: null, capturedMessageId: null };
   const adminIds = await getD1AdminBotRecipientIds(d1, env);
   const replyMarkup = inlineKeyboard.length > 0 ? { inline_keyboard: inlineKeyboard } : undefined;
+  let capturedFileId =
+    photoFileId && !String(photoFileId).startsWith('tg_photo_') && !String(photoFileId).startsWith('tg_file_')
+      ? photoFileId
+      : null;
+  let capturedChatId = null;
+  let capturedMessageId = null;
 
   for (const adminChatId of adminIds) {
     try {
-      if (photoFileId && !String(photoFileId).startsWith('tg_photo_') && !String(photoFileId).startsWith('tg_file_')) {
+      if (capturedFileId) {
         const photoRes = await sendTelegramApiPhoto(botToken, {
           chat_id: adminChatId,
-          photo: photoFileId,
+          photo: capturedFileId,
           caption: text,
           parse_mode: 'Markdown',
           reply_markup: replyMarkup,
         });
-        if (photoRes?.ok) continue;
+        if (photoRes?.ok) {
+          if (!capturedMessageId && photoRes.result?.message_id) {
+            capturedChatId = String(photoRes.result.chat?.id || adminChatId);
+            capturedMessageId = Number(photoRes.result.message_id);
+          }
+          continue;
+        }
       }
       if (imageBuffer && imageBuffer.length > 16) {
         const fd = new FormData();
         fd.append('chat_id', String(adminChatId));
         fd.append('photo', new Blob([imageBuffer], { type: mimeType }), 'proof.jpg');
-        fd.append('caption', text.replace(/[*_`]/g, ''));
+        fd.append('caption', stripTelegramMarkdownFormatting(text));
         if (replyMarkup) {
           fd.append('reply_markup', JSON.stringify(replyMarkup));
         }
@@ -881,7 +977,17 @@ async function notifyD1AdminsInTelegram(d1, env, { text, photoFileId = null, ima
           body: fd,
         });
         const rawJson = await rawRes.json().catch(() => null);
-        if (rawJson?.ok) continue;
+        if (rawJson?.ok) {
+          const photos = Array.isArray(rawJson.result?.photo) ? rawJson.result.photo : [];
+          if (!capturedFileId && photos.length > 0) {
+            capturedFileId = photos[photos.length - 1].file_id;
+          }
+          if (!capturedMessageId && rawJson.result?.message_id) {
+            capturedChatId = String(rawJson.result.chat?.id || adminChatId);
+            capturedMessageId = Number(rawJson.result.message_id);
+          }
+          continue;
+        }
       }
       await sendTelegramApiMessage(botToken, {
         chat_id: adminChatId,
@@ -893,6 +999,7 @@ async function notifyD1AdminsInTelegram(d1, env, { text, photoFileId = null, ima
       // Non-fatal per recipient
     }
   }
+  return { capturedFileId, capturedChatId, capturedMessageId };
 }
 
 async function getD1AdminBotState(d1, telegramId) {
@@ -1265,7 +1372,6 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
   if (actionKey.startsWith('cb:adm:users:')) {
     const page = Math.max(1, Number(actionKey.split(':')[3] || 1));
     const pageSize = 10;
-    const offset = (page - 1) * pageSize;
 
     const totalRow = await d1.prepare(`SELECT COUNT(*) AS cnt FROM users`).first();
     const totalUsers = Number(totalRow?.cnt || 0);
@@ -1281,7 +1387,10 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
            COALESCE(w.pending_paise, 0) AS pend_paise,
            COALESCE(w.lifetime_earned_paise, 0) AS earned_paise,
            COALESCE(w.withdrawn_paise, 0) AS wd_paise,
-           (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id) AS ref_count
+           (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id) AS ref_count,
+           (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id AND (r.funnel_status = 'REWARD_SETTLED' OR r.status = 'QUALIFIED')) AS qualified_ref_count,
+           (SELECT COUNT(*) FROM task_submissions ts WHERE ts.user_id = u.id AND ts.status = 'APPROVED') AS approved_tasks_count,
+           (SELECT COUNT(*) FROM user_reward_claims rc WHERE rc.user_id = u.id) AS reward_claims_count
          FROM users u
          LEFT JOIN user_wallet_summaries w ON w.user_id = u.id
          ORDER BY u.created_at DESC
@@ -1301,10 +1410,11 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
           ? '✅ Verified'
           : '⚠️ Unverified';
       return (
-        `*${rank}. ${u.first_name || 'Earner'}* (${uname})\n` +
+        `*${rank}. ${u.first_name || 'Earner'}* (\`${uname}\`)\n` +
         `   ├ 🆔 \`${u.telegram_id}\` | 🛡️ ${devBadge}\n` +
-        `   ├ 💰 Bal: \`${formatPaise(u.avail_paise)}\` | Earned: \`${formatPaise(u.earned_paise)}\` | W/D: \`${formatPaise(u.wd_paise)}\`\n` +
-        `   └ 👥 Refs: *${u.ref_count || 0}* | 🕒 Joined: ${formatIstDateTime(u.created_at)}`
+        `   ├ 💰 Bal: \`${formatPaise(u.avail_paise)}\` | Pend: \`${formatPaise(u.pend_paise)}\`\n` +
+        `   ├ 📈 Earned: \`${formatPaise(u.earned_paise)}\` (Tasks: *${u.approved_tasks_count || 0}* | Bonuses: *${u.reward_claims_count || 0}*) | W/D: \`${formatPaise(u.wd_paise)}\`\n` +
+        `   └ 👥 Referrals: *${u.qualified_ref_count || 0} qualified / ${u.ref_count || 0} total* | 🕒 ${formatIstDateTime(u.created_at)}`
       );
     });
 
@@ -1318,16 +1428,16 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
     }
 
     const quickUserButtons = [];
-    for (let i = 0; i < Math.min(rows.length, 4); i += 2) {
+    for (let i = 0; i < Math.min(rows.length, 6); i += 2) {
       const pair = [];
       pair.push({
-        text: `💰 ${rows[i].first_name || rows[i].telegram_id} (${formatPaise(rows[i].avail_paise)})`,
+        text: `👤 ${rows[i].first_name || rows[i].telegram_id} (${formatPaise(rows[i].avail_paise)})`,
         callback_data: `cb:adm:bal_u:${rows[i].id}`,
         style: 'primary',
       });
       if (rows[i + 1]) {
         pair.push({
-          text: `💰 ${rows[i + 1].first_name || rows[i + 1].telegram_id} (${formatPaise(rows[i + 1].avail_paise)})`,
+          text: `👤 ${rows[i + 1].first_name || rows[i + 1].telegram_id} (${formatPaise(rows[i + 1].avail_paise)})`,
           callback_data: `cb:adm:bal_u:${rows[i + 1].id}`,
           style: 'primary',
         });
@@ -1350,7 +1460,7 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
           navRow,
           ...quickUserButtons,
           [
-            { text: '🔍 Lookup & Manage Any User', callback_data: 'cb:adm:balance', style: 'success' },
+            { text: '🔍 Search by Telegram ID / @username', callback_data: 'cb:adm:balance', style: 'success' },
             { text: '🛡️ Admin Home', callback_data: 'cb:adm:home', style: 'danger' },
           ],
         ],
@@ -1360,7 +1470,7 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
   }
 
   // ==========================================================================
-  // MODULE 2: MANAGE USER BALANCE (`cb:adm:balance`, `cb:adm:bal_u:<id>`, `cb:adm:bal_act:...`)
+  // MODULE 2: MANAGE USER BALANCE & FULL EARNINGS HISTORY (`cb:adm:balance`, `cb:adm:bal_u:<id>`)
   // ==========================================================================
   if (actionKey === 'cb:adm:balance') {
     await setD1AdminBotState(d1, user.telegram_id, { mode: 'AWAITING_BALANCE_USER_LOOKUP' });
@@ -1396,7 +1506,7 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
       chat_id: chatId,
       parse_mode: 'Markdown',
       text:
-        `💰 *Manage User Wallet Balance (D1 Double-Entry Ledger)*\n` +
+        `💰 *Search & Manage User Wallet (D1 Double-Entry Ledger)*\n` +
         `━━━━━━━━━━━━━━━━━━━━━━\n` +
         `Reply with the user's *Telegram ID* (e.g. \`8670903515\`) or *@username*, OR select one of the recent users below:`,
       reply_markup: {
@@ -1496,7 +1606,6 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
       },
     });
 
-    // Notify the user in Telegram immediately
     await sendTelegramApiMessage(botToken, {
       chat_id: targetUser.telegram_id,
       parse_mode: 'Markdown',
@@ -1524,26 +1633,70 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
       if (cbId) await answerTelegramCallbackQuery(botToken, cbId, 'User not found', true);
       return true;
     }
-    const targetWallet = await ensureAndReconcileD1UserWallet(d1, targetUser.id);
-    const refCntRow = await d1
-      .prepare(`SELECT COUNT(*) AS cnt FROM referrals WHERE referrer_user_id = ?`)
-      .bind(targetUser.id)
-      .first();
+
+    const [targetWallet, refStatsRow, taskStatsRow, recentTxsRes] = await Promise.all([
+      ensureAndReconcileD1UserWallet(d1, targetUser.id),
+      d1
+        .prepare(
+          `SELECT
+             COUNT(*) AS total_refs,
+             COALESCE(SUM(CASE WHEN funnel_status = 'REWARD_SETTLED' OR status = 'QUALIFIED' THEN 1 ELSE 0 END), 0) AS qual_refs,
+             COALESCE(SUM(CASE WHEN funnel_status = 'REWARD_SETTLED' OR status = 'QUALIFIED' THEN referrer_reward_paise ELSE 0 END), 0) AS ref_earned_paise
+           FROM referrals WHERE referrer_user_id = ?`
+        )
+        .bind(targetUser.id)
+        .first(),
+      d1
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN status = 'APPROVED' THEN 1 ELSE 0 END), 0) AS approved_cnt,
+             COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' THEN 1 ELSE 0 END), 0) AS pending_cnt,
+             COALESCE(SUM(CASE WHEN status = 'APPROVED' THEN COALESCE(reward_paise_locked, reward_paise, 0) ELSE 0 END), 0) AS task_earned_paise
+           FROM task_submissions WHERE user_id = ?`
+        )
+        .bind(targetUser.id)
+        .first(),
+      d1
+        .prepare(
+          `SELECT transaction_type, total_amount_paise, description, created_at
+           FROM ledger_transactions
+           WHERE user_id = ?
+           ORDER BY created_at DESC
+           LIMIT 5`
+        )
+        .bind(targetUser.id)
+        .all(),
+    ]);
+
+    const recentTxs = recentTxsRes?.results || [];
+    const txHistoryLines =
+      recentTxs.length > 0
+        ? recentTxs
+            .map(
+              (tx) =>
+                `  • \`${formatPaise(tx.total_amount_paise)}\` — ${tx.description || tx.transaction_type} (${formatIstDateTime(tx.created_at)})`
+            )
+            .join('\n')
+        : '  • _No ledger transactions yet_';
 
     const userCardText =
-      `👤 *User Wallet & Security Profile*\n` +
+      `👤 *User Wallet, Referrals & Earnings Profile*\n` +
       `━━━━━━━━━━━━━━━━━━━━━━\n` +
-      `• *Name*: *${targetUser.first_name || 'Earner'}* (${targetUser.username ? `@${targetUser.username}` : 'no username'})\n` +
-      `• *Telegram ID*: \`${targetUser.telegram_id}\`\n` +
-      `• *Internal ID*: \`${targetUser.id}\`\n` +
+      `• *Name*: *${targetUser.first_name || 'Earner'}* (\`${targetUser.username ? `@${targetUser.username}` : 'no_username'}\`)\n` +
+      `• *Telegram ID*: \`${targetUser.telegram_id}\` | *Internal ID*: \`${targetUser.id}\`\n` +
       `• *Account Status*: \`${targetUser.account_status}\` (Risk: \`${targetUser.risk_tier}\`)\n` +
       `• *Device Verified*: ${targetUser.device_verified ? '✅ Bound Primary Device' : '⚠️ Unverified'}\n` +
+      `• *Joined*: ${formatIstDateTime(targetUser.created_at)}\n\n` +
+      `💰 *Live D1 Wallet Summary*\n` +
       `• *Available Balance*: \`${formatPaise(targetWallet?.available_paise)}\`\n` +
       `• *Pending Escrow*: \`${formatPaise(targetWallet?.pending_paise)}\`\n` +
       `• *Lifetime Earned*: \`${formatPaise(targetWallet?.lifetime_earned_paise)}\`\n` +
-      `• *Total Withdrawn*: \`${formatPaise(targetWallet?.withdrawn_paise)}\`\n` +
-      `• *Referrals*: *${refCntRow?.cnt || 0}* | *Joined*: ${formatIstDateTime(targetUser.created_at)}\n\n` +
-      `Tap a colourful button below to credit or debit this user's D1 wallet in real time:`;
+      `• *Total Withdrawn*: \`${formatPaise(targetWallet?.withdrawn_paise)}\`\n\n` +
+      `📊 *Earnings Breakdown & Referrals*\n` +
+      `• *Referrals*: *${refStatsRow?.qual_refs || 0} qualified / ${refStatsRow?.total_refs || 0} total* (\`${formatPaise(refStatsRow?.ref_earned_paise || 0)}\`)\n` +
+      `• *Tasks*: *${taskStatsRow?.approved_cnt || 0} approved* / *${taskStatsRow?.pending_cnt || 0} pending* (\`${formatPaise(taskStatsRow?.task_earned_paise || 0)}\`)\n\n` +
+      `📜 *Recent Earnings / Ledger History*:\n${txHistoryLines}\n\n` +
+      `Tap a button below to credit/debit this user's D1 wallet or manage device security:`;
 
     await sendTelegramApiMessage(botToken, {
       chat_id: chatId,
@@ -1593,11 +1746,29 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
       return true;
     }
 
+    const nowIso = new Date().toISOString();
+    // Atomic status transition guard so concurrent clicks never double-approve
+    const lockRes = await d1
+      .prepare(
+        `UPDATE task_submissions
+         SET status = 'APPROVED',
+             reviewed_by_admin_id = ?,
+             reviewer_notes = 'Approved & Paid via In-Bot Admin Panel',
+             reviewed_at = ?
+         WHERE id = ? AND status = 'PENDING_APPROVAL'`
+      )
+      .bind(adminCheck.adminId, nowIso, sub.id)
+      .run();
+
+    if (lockRes?.meta && Number(lockRes.meta.changes) === 0) {
+      if (cbId) await answerTelegramCallbackQuery(botToken, cbId, 'Already processed', true);
+      return true;
+    }
+
     const rewardPaise = Number(sub.reward_paise_locked || sub.reward_paise || 0);
     const subWallet = await ensureAndReconcileD1UserWallet(d1, sub.user_id);
     const taskRow = await d1.prepare(`SELECT title FROM tasks WHERE id = ?`).bind(sub.task_id).first();
     const subUser = await d1.prepare(`SELECT * FROM users WHERE id = ?`).bind(sub.user_id).first();
-    const nowIso = new Date().toISOString();
 
     const settleTx = await postD1DoubleEntryTransaction(d1, {
       idempotencyKey: `task_approve:${sub.id}`,
@@ -1616,16 +1787,8 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
 
     await d1.batch([
       d1
-        .prepare(
-          `UPDATE task_submissions
-           SET status = 'APPROVED',
-               settlement_ledger_tx_id = ?,
-               reviewed_by_admin_id = ?,
-               reviewer_notes = 'Approved & Paid via In-Bot Admin Panel',
-               reviewed_at = ?
-           WHERE id = ?`
-        )
-        .bind(settleTx.transaction.id, adminCheck.adminId, nowIso, sub.id),
+        .prepare(`UPDATE task_submissions SET settlement_ledger_tx_id = ? WHERE id = ?`)
+        .bind(settleTx.transaction.id, sub.id),
       d1
         .prepare(
           `UPDATE tasks
@@ -1655,7 +1818,6 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
       afterState: { status: 'APPROVED', rewardPaise, ledgerTxId: settleTx.transaction.id },
     });
 
-    // Notify the user in Telegram
     if (subUser?.telegram_id) {
       await sendTelegramApiMessage(botToken, {
         chat_id: subUser.telegram_id,
@@ -1683,8 +1845,9 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
         inline_keyboard: [
           [
             { text: '📸 Review Next Pending Proof', callback_data: 'cb:adm:pending:0', style: 'primary' },
-            { text: '🛡️ Admin Home', callback_data: 'cb:adm:home', style: 'danger' },
+            { text: '💸 Pending Withdrawals', callback_data: 'cb:adm:wds:0', style: 'success' },
           ],
+          [{ text: '🛡️ Admin Home', callback_data: 'cb:adm:home', style: 'danger' }],
         ],
       },
     });
@@ -1723,11 +1886,28 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
       return true;
     }
 
+    const nowIso = new Date().toISOString();
+    const lockRes = await d1
+      .prepare(
+        `UPDATE task_submissions
+         SET status = 'REJECTED',
+             rejection_reason = ?,
+             reviewed_by_admin_id = ?,
+             reviewed_at = ?
+         WHERE id = ? AND status = 'PENDING_APPROVAL'`
+      )
+      .bind(rejectionReason, adminCheck.adminId, nowIso, sub.id)
+      .run();
+
+    if (lockRes?.meta && Number(lockRes.meta.changes) === 0) {
+      if (cbId) await answerTelegramCallbackQuery(botToken, cbId, 'Already processed', true);
+      return true;
+    }
+
     const rewardPaise = Number(sub.reward_paise_locked || sub.reward_paise || 0);
     const subWallet = await ensureAndReconcileD1UserWallet(d1, sub.user_id);
     const taskRow = await d1.prepare(`SELECT title FROM tasks WHERE id = ?`).bind(sub.task_id).first();
     const subUser = await d1.prepare(`SELECT * FROM users WHERE id = ?`).bind(sub.user_id).first();
-    const nowIso = new Date().toISOString();
 
     const revTx = await postD1DoubleEntryTransaction(d1, {
       idempotencyKey: `task_reject:${sub.id}`,
@@ -1745,16 +1925,8 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
 
     await d1.batch([
       d1
-        .prepare(
-          `UPDATE task_submissions
-           SET status = 'REJECTED',
-               rejection_reason = ?,
-               reversal_ledger_tx_id = ?,
-               reviewed_by_admin_id = ?,
-               reviewed_at = ?
-           WHERE id = ?`
-        )
-        .bind(rejectionReason, revTx.transaction.id, adminCheck.adminId, nowIso, sub.id),
+        .prepare(`UPDATE task_submissions SET reversal_ledger_tx_id = ? WHERE id = ?`)
+        .bind(revTx.transaction.id, sub.id),
       d1
         .prepare(
           `UPDATE tasks
@@ -1787,15 +1959,16 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
       parse_mode: 'Markdown',
       text:
         `❌ *Submission \`${sub.id}\` Rejected*\n\n` +
-        `• *User*: *${subUser?.first_name || sub.user_id}*\n` +
+        `• *User*: *${subUser?.first_name || sub.user_id}* (\`${subUser?.telegram_id || ''}\`)\n` +
         `• *Reason*: ${rejectionReason}\n` +
         `• *Escrow Reversed*: \`${formatPaise(rewardPaise)}\``,
       reply_markup: {
         inline_keyboard: [
           [
             { text: '📸 Review Next Pending Proof', callback_data: 'cb:adm:pending:0', style: 'primary' },
-            { text: '🛡️ Admin Home', callback_data: 'cb:adm:home', style: 'danger' },
+            { text: '💸 Pending Withdrawals', callback_data: 'cb:adm:wds:0', style: 'success' },
           ],
+          [{ text: '🛡️ Admin Home', callback_data: 'cb:adm:home', style: 'danger' }],
         ],
       },
     });
@@ -1812,10 +1985,29 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
       return true;
     }
 
+    const nowIso = new Date().toISOString();
+    const newStatus = isPaid ? 'PAID' : 'REJECTED';
+    const lockRes = await d1
+      .prepare(
+        `UPDATE withdrawal_requests
+         SET status = ?,
+             processed_by_admin_id = ?,
+             reviewed_by_admin_id = ?,
+             processed_at = ?
+         WHERE id = ? AND status = 'PENDING'`
+      )
+      .bind(newStatus, adminCheck.adminId, adminCheck.adminId, nowIso, wd.id)
+      .run();
+
+    if (lockRes?.meta && Number(lockRes.meta.changes) === 0) {
+      if (cbId) await answerTelegramCallbackQuery(botToken, cbId, 'Already processed', true);
+      return true;
+    }
+
     const amountPaise = Number(wd.requested_amount_paise || wd.amount_paise || 0);
     const wdWallet = await ensureAndReconcileD1UserWallet(d1, wd.user_id);
     const wdUser = await d1.prepare(`SELECT * FROM users WHERE id = ?`).bind(wd.user_id).first();
-    const nowIso = new Date().toISOString();
+    const destLabel = wd.upi_vpa || wd.bank_account_number_masked || `${wd.bank_account_holder || ''} ${wd.bank_ifsc || ''}`.trim() || 'UPI';
 
     if (isPaid) {
       const bankRef = `UTR${Date.now().toString().slice(-8)}`;
@@ -1837,11 +2029,10 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
       await d1
         .prepare(
           `UPDATE withdrawal_requests
-           SET status = 'PAID', bank_reference_id = ?, settlement_ledger_tx_id = ?,
-               processed_by_admin_id = ?, reviewed_by_admin_id = ?, processed_at = ?
+           SET bank_reference_id = ?, settlement_ledger_tx_id = ?
            WHERE id = ?`
         )
-        .bind(bankRef, paidTx.transaction.id, adminCheck.adminId, adminCheck.adminId, nowIso, wd.id)
+        .bind(bankRef, paidTx.transaction.id, wd.id)
         .run();
 
       await ensureAndReconcileD1UserWallet(d1, wd.user_id);
@@ -1852,11 +2043,31 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
           parse_mode: 'Markdown',
           text:
             `💸 *Withdrawal Paid!* (\`${formatPaise(amountPaise)}\`)\n\n` +
-            `Your withdrawal to \`${wd.upi_vpa || wd.bank_account_number_masked}\` has been settled!\n` +
+            `Your withdrawal to \`${destLabel}\` has been settled!\n` +
             `• *Reference*: \`${bankRef}\``,
         });
       }
       if (cbId) await answerTelegramCallbackQuery(botToken, cbId, `✅ Marked Paid (${formatPaise(amountPaise)})`);
+
+      await sendTelegramApiMessage(botToken, {
+        chat_id: chatId,
+        parse_mode: 'Markdown',
+        text:
+          `✅ *Withdrawal \`${wd.id}\` Marked as Paid!*\n\n` +
+          `• *User*: *${wdUser?.first_name || wd.user_id}* (\`${wdUser?.telegram_id || ''}\`)\n` +
+          `• *Amount*: \`${formatPaise(amountPaise)}\`\n` +
+          `• *Destination*: \`${destLabel}\`\n` +
+          `• *UTR / Reference*: \`${bankRef}\``,
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: '💸 Next Pending Withdrawal', callback_data: 'cb:adm:wds:0', style: 'success' },
+              { text: '📸 Pending Proofs', callback_data: 'cb:adm:pending:0', style: 'primary' },
+            ],
+            [{ text: '🛡️ Admin Home', callback_data: 'cb:adm:home', style: 'danger' }],
+          ],
+        },
+      });
     } else {
       const refundTx = await postD1DoubleEntryTransaction(d1, {
         idempotencyKey: `withdraw_reject:${wd.id}`,
@@ -1875,14 +2086,14 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
       await d1
         .prepare(
           `UPDATE withdrawal_requests
-           SET status = 'REJECTED', rejection_reason = 'Refunded by Admin via Bot',
-               refund_ledger_tx_id = ?, processed_by_admin_id = ?, reviewed_by_admin_id = ?, processed_at = ?
+           SET rejection_reason = 'Refunded by Admin via Bot',
+               refund_ledger_tx_id = ?
            WHERE id = ?`
         )
-        .bind(refundTx.transaction.id, adminCheck.adminId, adminCheck.adminId, nowIso, wd.id)
+        .bind(refundTx.transaction.id, wd.id)
         .run();
 
-      await ensureAndReconcileD1UserWallet(d1, wd.user_id);
+      const updatedWallet = await ensureAndReconcileD1UserWallet(d1, wd.user_id);
 
       if (wdUser?.telegram_id) {
         await sendTelegramApiMessage(botToken, {
@@ -1890,40 +2101,137 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
           parse_mode: 'Markdown',
           text:
             `ℹ️ *Withdrawal Refunded to Wallet*\n\n` +
-            `Your withdrawal request of \`${formatPaise(amountPaise)}\` was returned to your Available Balance.`,
+            `Your withdrawal request of \`${formatPaise(amountPaise)}\` was returned to your Available Balance (\`${formatPaise(updatedWallet?.available_paise)}\`).`,
         });
       }
       if (cbId) await answerTelegramCallbackQuery(botToken, cbId, `❌ Rejected & Refunded ${formatPaise(amountPaise)}`);
+
+      await sendTelegramApiMessage(botToken, {
+        chat_id: chatId,
+        parse_mode: 'Markdown',
+        text:
+          `❌ *Withdrawal \`${wd.id}\` Rejected & Refunded!*\n\n` +
+          `• *User*: *${wdUser?.first_name || wd.user_id}* (\`${wdUser?.telegram_id || ''}\`)\n` +
+          `• *Refunded to Available Balance*: \`+${formatPaise(amountPaise)}\``,
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: '💸 Next Pending Withdrawal', callback_data: 'cb:adm:wds:0', style: 'success' },
+              { text: '📸 Pending Proofs', callback_data: 'cb:adm:pending:0', style: 'primary' },
+            ],
+            [{ text: '🛡️ Admin Home', callback_data: 'cb:adm:home', style: 'danger' }],
+          ],
+        },
+      });
     }
 
-    actionKey = 'cb:adm:pending:0';
+    return true;
   }
 
-  if (actionKey.startsWith('cb:adm:pending:')) {
-    const idx = Math.max(0, Number(actionKey.split(':')[3] || 0));
-    const pendingSubsRes = await d1
-      .prepare(
-        `SELECT s.*, u.telegram_id, u.username, u.first_name, u.device_verified, t.title AS task_title
-         FROM task_submissions s
-         JOIN users u ON u.id = s.user_id
-         JOIN tasks t ON t.id = s.task_id
-         WHERE s.status = 'PENDING_APPROVAL'
-         ORDER BY s.submitted_at ASC
-         LIMIT 25`
-      )
-      .all();
-    const pendingSubs = pendingSubsRes?.results || [];
-
+  if (actionKey.startsWith('cb:adm:wds:')) {
+    const wdIdx = Math.max(0, Number(actionKey.split(':')[3] || 0));
     const pendingWdsRes = await d1
       .prepare(
         `SELECT w.*, u.telegram_id, u.username, u.first_name
          FROM withdrawal_requests w
-         JOIN users u ON u.id = w.user_id
+         LEFT JOIN users u ON u.id = w.user_id
          WHERE w.status = 'PENDING'
          ORDER BY w.requested_at ASC
-         LIMIT 10`
+         LIMIT 50`
       )
       .all();
+    const pendingWds = pendingWdsRes?.results || [];
+
+    if (cbId) {
+      await answerTelegramCallbackQuery(botToken, cbId, `${pendingWds.length} pending withdrawal(s)`);
+    }
+
+    if (pendingWds.length === 0) {
+      await sendTelegramApiMessage(botToken, {
+        chat_id: chatId,
+        parse_mode: 'Markdown',
+        text: `✅ *No Pending Withdrawals*\n\nAll UPI and Bank payout requests have been processed.`,
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: '📸 Pending Task Proofs', callback_data: 'cb:adm:pending:0', style: 'primary' },
+              { text: '🛡️ Admin Home', callback_data: 'cb:adm:home', style: 'danger' },
+            ],
+          ],
+        },
+      });
+      return true;
+    }
+
+    const safeWdIdx = Math.min(wdIdx, pendingWds.length - 1);
+    const wd = pendingWds[safeWdIdx];
+    const wdAmt = Number(wd.requested_amount_paise || wd.amount_paise || 0);
+    const wdNavRow = [];
+    if (safeWdIdx > 0) {
+      wdNavRow.push({ text: '⬅️ Prev Payout', callback_data: `cb:adm:wds:${safeWdIdx - 1}`, style: 'primary' });
+    }
+    if (safeWdIdx < pendingWds.length - 1) {
+      wdNavRow.push({ text: '➡️ Next Payout', callback_data: `cb:adm:wds:${safeWdIdx + 1}`, style: 'primary' });
+    }
+
+    await sendTelegramApiMessage(botToken, {
+      chat_id: chatId,
+      parse_mode: 'Markdown',
+      text:
+        `💸 *Pending Withdrawal Request (${safeWdIdx + 1} of ${pendingWds.length})*\n` +
+        `━━━━━━━━━━━━━━━━━━━━━━\n` +
+        `• *Withdrawal ID*: \`${wd.id}\`\n` +
+        `• *User*: *${wd.first_name || 'Earner'}* (\`${wd.username ? `@${wd.username}` : wd.telegram_id || wd.user_id}\`)\n` +
+        `• *Telegram ID*: \`${wd.telegram_id || 'N/A'}\`\n` +
+        `• *Amount*: \`${formatPaise(wdAmt)}\` (Net: \`${formatPaise(wd.net_payout_paise || wdAmt)}\`)\n` +
+        `• *Method*: \`${wd.payout_method || 'UPI'}\`\n` +
+        `• *Destination*: \`${wd.upi_vpa || `${wd.bank_account_holder || ''} / ${wd.bank_ifsc || ''}`}\`\n` +
+        `• *Requested*: ${formatIstDateTime(wd.requested_at)}`,
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: `✅ Mark as Paid (${formatPaise(wdAmt)})`, callback_data: `cb:adm:wd_paid:${wd.id}`, style: 'success' },
+            { text: '❌ Reject & Refund', callback_data: `cb:adm:wd_rej:${wd.id}`, style: 'danger' },
+          ],
+          [{ text: '👤 View User Wallet & History', callback_data: `cb:adm:bal_u:${wd.user_id}`, style: 'primary' }],
+          ...(wdNavRow.length > 0 ? [wdNavRow] : []),
+          [
+            { text: '📸 Review Pending Proofs', callback_data: 'cb:adm:pending:0', style: 'primary' },
+            { text: '🛡️ Admin Home', callback_data: 'cb:adm:home', style: 'danger' },
+          ],
+        ],
+      },
+    });
+    return true;
+  }
+
+  if (actionKey.startsWith('cb:adm:pending:')) {
+    const idx = Math.max(0, Number(actionKey.split(':')[3] || 0));
+    const [pendingSubsRes, pendingWdsRes] = await Promise.all([
+      d1
+        .prepare(
+          `SELECT s.*, u.telegram_id, u.username, u.first_name, u.device_verified,
+                  COALESCE(t.title, s.task_id) AS task_title
+           FROM task_submissions s
+           LEFT JOIN users u ON u.id = s.user_id
+           LEFT JOIN tasks t ON t.id = s.task_id
+           WHERE s.status = 'PENDING_APPROVAL'
+           ORDER BY s.submitted_at ASC
+           LIMIT 50`
+        )
+        .all(),
+      d1
+        .prepare(
+          `SELECT w.*, u.telegram_id, u.username, u.first_name
+           FROM withdrawal_requests w
+           LEFT JOIN users u ON u.id = w.user_id
+           WHERE w.status = 'PENDING'
+           ORDER BY w.requested_at ASC
+           LIMIT 50`
+        )
+        .all(),
+    ]);
+    const pendingSubs = pendingSubsRes?.results || [];
     const pendingWds = pendingWdsRes?.results || [];
 
     if (cbId) {
@@ -1963,20 +2271,20 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
         `📸 *Pending Proof Review (${safeIdx + 1} of ${pendingSubs.length})*\n` +
         `━━━━━━━━━━━━━━━━━━━━━━\n` +
         `• *Submission ID*: \`${sub.id}\`\n` +
-        `• *Task*: *${sub.task_title}*\n` +
+        `• *Task*: *${sub.task_title || sub.task_id}*\n` +
         `• *Reward to Credit*: \`${formatPaise(rewardPaise)}\`\n` +
-        `• *User*: *${sub.first_name || 'Earner'}* (${sub.username ? `@${sub.username}` : 'no username'})\n` +
-        `• *Telegram ID*: \`${sub.telegram_id}\`\n` +
+        `• *User*: *${sub.first_name || 'Earner'}* (\`${sub.username ? `@${sub.username}` : 'no_username'}\`)\n` +
+        `• *Telegram ID*: \`${sub.telegram_id || sub.user_id}\`\n` +
         `• *Device Status*: ${sub.device_verified ? '✅ Verified Primary' : '⚠️ Unverified'}\n` +
         `• *User Notes*: ${sub.user_notes || 'Completed task'}\n` +
         `• *Submitted*: ${formatIstDateTime(sub.submitted_at)}`;
 
       const subNavRow = [];
       if (safeIdx > 0) {
-        subNavRow.push({ text: '⬅️ Prev Proof', callback_data: `cb:adm:pending:${safeIdx - 1}`, style: 'primary' });
+        subNavRow.push({ text: `⬅️ Prev Proof (${safeIdx}/${pendingSubs.length})`, callback_data: `cb:adm:pending:${safeIdx - 1}`, style: 'primary' });
       }
       if (safeIdx < pendingSubs.length - 1) {
-        subNavRow.push({ text: '➡️ Next Proof', callback_data: `cb:adm:pending:${safeIdx + 1}`, style: 'primary' });
+        subNavRow.push({ text: `➡️ Next Proof (${safeIdx + 2}/${pendingSubs.length})`, callback_data: `cb:adm:pending:${safeIdx + 1}`, style: 'primary' });
       }
 
       const proofKb = [
@@ -1989,6 +2297,9 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
           { text: '👤 View User Wallet', callback_data: `cb:adm:bal_u:${sub.user_id}`, style: 'primary' },
         ],
         ...(subNavRow.length > 0 ? [subNavRow] : []),
+        ...(pendingWds.length > 0
+          ? [[{ text: `💸 Review Pending Withdrawals (${pendingWds.length})`, callback_data: 'cb:adm:wds:0', style: 'success' }]]
+          : []),
         [{ text: '🛡️ Back to Admin Home', callback_data: 'cb:adm:home', style: 'primary' }],
       ];
 
@@ -2018,9 +2329,13 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
       }
     }
 
-    if (pendingWds.length > 0) {
+    if (pendingWds.length > 0 && pendingSubs.length === 0) {
       const wd = pendingWds[0];
       const wdAmt = Number(wd.requested_amount_paise || wd.amount_paise || 0);
+      const wdNavRow = [];
+      if (pendingWds.length > 1) {
+        wdNavRow.push({ text: `➡️ Next Payout (2/${pendingWds.length})`, callback_data: 'cb:adm:wds:1', style: 'primary' });
+      }
       await sendTelegramApiMessage(botToken, {
         chat_id: chatId,
         parse_mode: 'Markdown',
@@ -2028,17 +2343,20 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
           `💸 *Pending Withdrawal Request (1 of ${pendingWds.length})*\n` +
           `━━━━━━━━━━━━━━━━━━━━━━\n` +
           `• *Withdrawal ID*: \`${wd.id}\`\n` +
-          `• *User*: *${wd.first_name || 'Earner'}* (\`${wd.telegram_id}\`)\n` +
+          `• *User*: *${wd.first_name || 'Earner'}* (\`${wd.telegram_id || wd.user_id}\`)\n` +
           `• *Amount*: \`${formatPaise(wdAmt)}\` (Net: \`${formatPaise(wd.net_payout_paise || wdAmt)}\`)\n` +
-          `• *Method*: \`${wd.payout_method}\`\n` +
-          `• *Destination*: \`${wd.upi_vpa || `${wd.bank_account_holder} / ${wd.bank_ifsc}`}\`\n` +
+          `• *Method*: \`${wd.payout_method || 'UPI'}\`\n` +
+          `• *Destination*: \`${wd.upi_vpa || `${wd.bank_account_holder || ''} / ${wd.bank_ifsc || ''}`}\`\n` +
           `• *Requested*: ${formatIstDateTime(wd.requested_at)}`,
         reply_markup: {
           inline_keyboard: [
             [
-              { text: `✅ Mark Paid (${formatPaise(wdAmt)})`, callback_data: `cb:adm:wd_paid:${wd.id}`, style: 'success' },
+              { text: `✅ Mark as Paid (${formatPaise(wdAmt)})`, callback_data: `cb:adm:wd_paid:${wd.id}`, style: 'success' },
               { text: '❌ Reject & Refund', callback_data: `cb:adm:wd_rej:${wd.id}`, style: 'danger' },
             ],
+            [{ text: '👤 View User Wallet & History', callback_data: `cb:adm:bal_u:${wd.user_id}`, style: 'primary' }],
+            ...(wdNavRow.length > 0 ? [wdNavRow] : []),
+            [{ text: '🛡️ Back to Admin Home', callback_data: 'cb:adm:home', style: 'danger' }],
           ],
         },
       });
@@ -2562,6 +2880,15 @@ async function handleD1TelegramWebhook(request, env, d1) {
   const update = await request.json().catch(() => ({}));
   const botToken = String(env.TELEGRAM_BOT_TOKEN || '').trim();
 
+  // Deduplicate duplicate webhook deliveries & rapid double-taps immediately
+  const lockClaimed = await claimD1TelegramUpdateLock(d1, update);
+  if (!lockClaimed) {
+    if (update.callback_query?.id && botToken) {
+      await answerTelegramCallbackQuery(botToken, update.callback_query.id).catch(() => null);
+    }
+    return jsonResponse({ ok: true, deduplicated: true }, 200, request);
+  }
+
   // Auto-discover private proof channel ID (-100...) if bot is added to proof channel
   const channelChat =
     update?.channel_post?.chat ||
@@ -2590,14 +2917,57 @@ async function handleD1TelegramWebhook(request, env, d1) {
     return jsonResponse({ ok: true, status: 'NO_SENDER' }, 200, request);
   }
 
-  const config = await getD1PlatformConfig(d1, env);
   const rawText = (update.callback_query?.data || update.message?.text || update.message?.caption || '/start').trim();
   const startPayload = rawText.startsWith('/start ') ? rawText.slice(7).trim() : null;
 
-  let user = await ensureD1TelegramUser(d1, from, startPayload, config);
-  let wallet = await ensureAndReconcileD1UserWallet(d1, user.id);
-  const eligibility = await getD1WithdrawalEligibility(d1, user.id, config);
-  const adminCheck = await checkIsD1BotAdmin(d1, env, user.telegram_id);
+  // Answer callback query immediately in parallel with context loading so button loading indicator clears in <200ms
+  const earlyAckPromise =
+    update.callback_query?.id && botToken && rawText !== 'cb:verify_force_join'
+      ? answerTelegramCallbackQuery(botToken, update.callback_query.id).catch(() => null)
+      : Promise.resolve(null);
+
+  // Fast single-round-trip parallel lookup instead of 16 sequential D1 queries
+  const [config, fastUserRow, adminCheck] = await Promise.all([
+    getD1PlatformConfig(d1, env),
+    d1
+      .prepare(
+        `SELECT u.*,
+                w.available_account_id,
+                w.pending_account_id,
+                w.clearing_account_id,
+                w.available_paise AS w_available_paise,
+                w.pending_paise AS w_pending_paise,
+                w.withdrawal_locked_paise AS w_withdrawal_locked_paise,
+                w.lifetime_earned_paise AS w_lifetime_earned_paise,
+                w.withdrawn_paise AS w_withdrawn_paise
+         FROM users u
+         LEFT JOIN user_wallet_summaries w ON w.user_id = u.id
+         WHERE u.telegram_id = ?`
+      )
+      .bind(String(from.id))
+      .first(),
+    checkIsD1BotAdmin(d1, env, from.id),
+    earlyAckPromise,
+  ]);
+
+  let user = fastUserRow;
+  let wallet = null;
+  if (!user || !user.available_account_id) {
+    user = await ensureD1TelegramUser(d1, from, startPayload, config);
+    wallet = await ensureAndReconcileD1UserWallet(d1, user.id);
+  } else {
+    wallet = {
+      user_id: user.id,
+      available_account_id: user.available_account_id,
+      pending_account_id: user.pending_account_id,
+      clearing_account_id: user.clearing_account_id,
+      available_paise: Number(user.w_available_paise || 0),
+      pending_paise: Number(user.w_pending_paise || 0),
+      withdrawal_locked_paise: Number(user.w_withdrawal_locked_paise || 0),
+      lifetime_earned_paise: Number(user.w_lifetime_earned_paise || 0),
+      withdrawn_paise: Number(user.w_withdrawn_paise || 0),
+    };
+  }
 
   // Build personalized Mini App launch link with compact HMAC startapp token so opening from Bot never returns 401!
   const sessionSecret = botToken || env.DEVICE_FINGERPRINT_SECRET || 'cashvibe_session_signing_secret';
@@ -2627,7 +2997,7 @@ async function handleD1TelegramWebhook(request, env, d1) {
     rawText.includes('Back to User Menu');
 
   if (adminCheck.isAdmin) {
-    const activeAdminState = await getD1AdminBotState(d1, user.telegram_id);
+    const activeAdminState = isAdminTrigger ? null : await getD1AdminBotState(d1, user.telegram_id);
     if (isAdminTrigger || (activeAdminState && update.message && !rawText.startsWith('/start'))) {
       const handledByAdmin = await handleD1AdminBotAction({
         d1,
@@ -2658,6 +3028,8 @@ async function handleD1TelegramWebhook(request, env, d1) {
     });
     return jsonResponse({ ok: true, handled: true, unauthorizedAdmin: true }, 200, request);
   }
+
+  const eligibility = await getD1WithdrawalEligibility(d1, user.id, config);
 
   // Handle Force-Join Verification Callback
   if (rawText === 'cb:verify_force_join' || rawText === '✅ Verify Force Join') {
@@ -3683,7 +4055,15 @@ export default {
             .all(),
           d1.prepare(`SELECT * FROM spin_wheel_slices WHERE is_active = 1 ORDER BY sort_order ASC`).all(),
           d1.prepare(`SELECT * FROM scratch_card_pools WHERE is_active = 1`).all(),
-          d1.prepare(`SELECT * FROM achievements WHERE is_active = 1`).all(),
+          d1
+            .prepare(
+              `SELECT * FROM achievements
+               WHERE is_active = 1
+                 AND id != 'ach_refer_5'
+                 AND code != 'SQUAD_LEADER'
+                 AND milestone_type != 'REFERRALS_QUALIFIED'`
+            )
+            .all(),
           d1.prepare(`SELECT achievement_id FROM user_achievements WHERE user_id = ?`).bind(user.id).all(),
           d1
             .prepare(`SELECT * FROM user_reward_claims WHERE user_id = ? ORDER BY created_at DESC LIMIT 100`)
@@ -3718,7 +4098,12 @@ export default {
         const withdrawals = wdsRes.results || [];
         const spinSlices = spinRes.results || [];
         const scratchPools = scratchRes.results || [];
-        const allAchievements = achRes.results || [];
+        const allAchievements = (achRes.results || []).filter(
+          (a) =>
+            a.id !== 'ach_refer_5' &&
+            a.code !== 'SQUAD_LEADER' &&
+            a.milestone_type !== 'REFERRALS_QUALIFIED'
+        );
         const claimedAchIds = new Set((userAchRes.results || []).map((r) => r.achievement_id));
         const allRewardClaims = claimsRes.results || [];
         const rawLedgerTxs = txsRes.results || [];
@@ -4660,53 +5045,43 @@ export default {
         let telegramMessageLink = `https://t.me/c/${telegramChatId.replace(/^-100/, '').replace(/^-/, '')}/${telegramMessageId}`;
 
         if (botToken && proofChannelId) {
-          const caption = [
-            '📸 CashVibe Task Proof Submission',
-            '━━━━━━━━━━━━━━━━━━━━━━',
-            `• Submission ID: ${subId}`,
-            `• User Telegram ID: ${user.telegram_id}`,
-            `• Username: ${user.username ? `@${user.username}` : 'N/A'}`,
-            `• User Display Name: ${user.first_name}`,
-            `• Task ID: ${task.id}`,
-            `• Task Title: ${task.title}`,
-            `• Reward Amount: ${formatPaise(rewardPaise)}`,
-            `• Device ID: ${deviceId}`,
-            `• Notes: ${userNotes}`,
-          ].join('\n');
+          try {
+            const caption = [
+              '📸 CashVibe Task Proof Submission',
+              '━━━━━━━━━━━━━━━━━━━━━━',
+              `• Submission ID: ${subId}`,
+              `• User Telegram ID: ${user.telegram_id}`,
+              `• Username: ${user.username ? `@${user.username}` : 'N/A'}`,
+              `• User Display Name: ${user.first_name}`,
+              `• Task ID: ${task.id}`,
+              `• Task Title: ${task.title}`,
+              `• Reward Amount: ${formatPaise(rewardPaise)}`,
+              `• Device ID: ${deviceId}`,
+              `• Notes: ${userNotes}`,
+            ].join('\n');
 
-          const formData = new FormData();
-          formData.append('chat_id', proofChannelId);
-          formData.append('photo', new Blob([imageBuffer], { type: mimeType }), body.imageFileName || 'proof.jpg');
-          formData.append('caption', caption);
+            const formData = new FormData();
+            formData.append('chat_id', proofChannelId);
+            formData.append('photo', new Blob([imageBuffer], { type: mimeType }), body.imageFileName || 'proof.jpg');
+            formData.append('caption', caption);
 
-          const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendPhoto`, {
-            method: 'POST',
-            body: formData,
-          });
-          const tgJson = await tgRes.json().catch(() => null);
-          if (!tgRes.ok || !tgJson?.ok || !tgJson?.result?.message_id) {
-            return jsonResponse(
-              {
-                ok: false,
-                error: {
-                  code: 'TELEGRAM_PROOF_STORAGE_FAILED',
-                  message: `Could not upload proof to private Telegram proof channel: ${
-                    tgJson?.description || `HTTP ${tgRes.status}`
-                  }`,
-                },
-              },
-              502,
-              request
-            );
+            const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendPhoto`, {
+              method: 'POST',
+              body: formData,
+            });
+            const tgJson = await tgRes.json().catch(() => null);
+            if (tgRes.ok && tgJson?.ok && tgJson?.result?.message_id) {
+              telegramChatId = String(tgJson.result.chat?.id || proofChannelId);
+              telegramMessageId = Number(tgJson.result.message_id);
+              const photos = Array.isArray(tgJson.result.photo) ? tgJson.result.photo : [];
+              telegramFileId =
+                photos.length > 0 ? photos[photos.length - 1].file_id : `tg_file_${telegramMessageId}`;
+              const cleanChanNum = telegramChatId.replace(/^-100/, '').replace(/^-/, '');
+              telegramMessageLink = `https://t.me/c/${cleanChanNum}/${telegramMessageId}`;
+            }
+          } catch {
+            // Fall through to admin notification photo upload & D1 storage
           }
-
-          telegramChatId = String(tgJson.result.chat?.id || proofChannelId);
-          telegramMessageId = Number(tgJson.result.message_id);
-          const photos = Array.isArray(tgJson.result.photo) ? tgJson.result.photo : [];
-          telegramFileId =
-            photos.length > 0 ? photos[photos.length - 1].file_id : `tg_file_${telegramMessageId}`;
-          const cleanChanNum = telegramChatId.replace(/^-100/, '').replace(/^-/, '');
-          telegramMessageLink = `https://t.me/c/${cleanChanNum}/${telegramMessageId}`;
         }
 
         const wallet = await ensureAndReconcileD1UserWallet(d1, user.id);
@@ -4767,7 +5142,7 @@ export default {
             .bind(rewardPaise, nowIso, task.id),
         ]);
 
-        await notifyD1AdminsInTelegram(d1, env, {
+        const notifyResult = await notifyD1AdminsInTelegram(d1, env, {
           photoFileId: telegramFileId,
           imageBuffer,
           mimeType,
@@ -4777,7 +5152,7 @@ export default {
             `• *Submission ID*: \`${subId}\`\n` +
             `• *Task*: *${task.title}*\n` +
             `• *Reward Amount*: \`${formatPaise(rewardPaise)}\`\n` +
-            `• *User*: *${user.first_name || 'Earner'}* (${user.username ? `@${user.username}` : 'no username'})\n` +
+            `• *User*: *${user.first_name || 'Earner'}* (\`${user.username ? `@${user.username}` : 'no_username'}\`)\n` +
             `• *Telegram ID*: \`${user.telegram_id}\`\n` +
             `• *Device*: ${user.device_verified ? '✅ Bound Primary' : '⚠️ Unverified'}\n` +
             `• *Notes*: ${userNotes}`,
@@ -4792,6 +5167,29 @@ export default {
             ],
           ],
         });
+
+        // If proofChannelId wasn't configured or failed, store the real Telegram file_id captured when sending to admin chat
+        if (
+          notifyResult?.capturedFileId &&
+          (String(telegramFileId).startsWith('tg_photo_') || String(telegramFileId).startsWith('tg_file_'))
+        ) {
+          await d1
+            .prepare(
+              `UPDATE task_submissions
+               SET telegram_file_id = ?,
+                   telegram_chat_id = COALESCE(?, telegram_chat_id),
+                   telegram_message_id = COALESCE(?, telegram_message_id)
+               WHERE id = ?`
+            )
+            .bind(
+              notifyResult.capturedFileId,
+              notifyResult.capturedChatId,
+              notifyResult.capturedMessageId,
+              subId
+            )
+            .run()
+            .catch(() => null);
+        }
 
         return jsonResponse(
           {
@@ -5239,8 +5637,13 @@ export default {
           .prepare(`SELECT * FROM achievements WHERE id = ? AND is_active = 1`)
           .bind(achClaimMatch[1])
           .first();
-        if (!ach) {
-          return jsonResponse({ ok: false, error: { code: 'NOT_FOUND', message: 'Achievement not found.' } }, 404, request);
+        if (
+          !ach ||
+          ach.id === 'ach_refer_5' ||
+          ach.code === 'SQUAD_LEADER' ||
+          ach.milestone_type === 'REFERRALS_QUALIFIED'
+        ) {
+          return jsonResponse({ ok: false, error: { code: 'NOT_FOUND', message: 'Achievement not found or disabled.' } }, 404, request);
         }
 
         const alreadyClaimed = await d1
@@ -5969,19 +6372,22 @@ export default {
         const proofChannelId = String(
           env.PROOF_STORAGE_CHANNEL_ID || env.TELEGRAM_PROOF_CHANNEL_ID || config.telegramProofChannelId || ''
         ).trim();
+        const todayIst = getTodayIstString();
+        const last24hIso = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
 
         const [
-          usersCountRow,
+          userSummaryRow,
           activeTasksCountRow,
-          pendingSubsCountRow,
-          pendingWdsCountRow,
-          restrictedCountRow,
+          subStatsRow,
+          wdStatsRow,
+          refStatsRow,
           pendingDcrCountRow,
           walletSumsRow,
           ledgerAccountsRes,
+          recentLedgerTxsRes,
           tasksRes,
-          pendingSubsRes,
-          pendingWdsRes,
+          allSubsRes,
+          allWdsRes,
           usersRes,
           refsRes,
           spinRes,
@@ -5996,12 +6402,47 @@ export default {
           dcrRes,
           dlogsRes,
         ] = await Promise.all([
-          d1.prepare(`SELECT COUNT(*) AS cnt FROM users`).first(),
+          d1
+            .prepare(
+              `SELECT
+                 COUNT(*) AS total_users,
+                 COALESCE(SUM(CASE WHEN substr(created_at, 1, 10) = ? THEN 1 ELSE 0 END), 0) AS daily_registrations,
+                 COALESCE(SUM(CASE WHEN last_active_at >= ? OR updated_at >= ? THEN 1 ELSE 0 END), 0) AS active_users_24h,
+                 COALESCE(SUM(CASE WHEN account_status = 'ACTIVE' AND (last_active_at IS NULL OR last_active_at < ?) THEN 1 ELSE 0 END), 0) AS inactive_users,
+                 COALESCE(SUM(CASE WHEN channel_verified = 1 OR (updates_channel_verified = 1 AND discussion_group_verified = 1) THEN 1 ELSE 0 END), 0) AS channel_verified_users,
+                 COALESCE(SUM(CASE WHEN device_verified = 1 THEN 1 ELSE 0 END), 0) AS device_verified_users,
+                 COALESCE(SUM(CASE WHEN account_status != 'ACTIVE' OR risk_tier = 'RESTRICTED' THEN 1 ELSE 0 END), 0) AS restricted_users
+               FROM users`
+            )
+            .bind(todayIst, last24hIso, last24hIso, last24hIso)
+            .first(),
           d1.prepare(`SELECT COUNT(*) AS cnt FROM tasks WHERE status = 'ACTIVE' AND deleted_at IS NULL`).first(),
-          d1.prepare(`SELECT COUNT(*) AS cnt FROM task_submissions WHERE status = 'PENDING_APPROVAL'`).first(),
-          d1.prepare(`SELECT COUNT(*) AS cnt FROM withdrawal_requests WHERE status = 'PENDING'`).first(),
-          d1.prepare(`SELECT COUNT(*) AS cnt FROM users WHERE account_status != 'ACTIVE' OR risk_tier = 'RESTRICTED'`).first(),
-          d1.prepare(`SELECT COUNT(*) AS cnt FROM device_change_requests WHERE status = 'PENDING'`).first(),
+          d1
+            .prepare(
+              `SELECT
+                 COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' THEN 1 ELSE 0 END), 0) AS pending_cnt,
+                 COALESCE(SUM(CASE WHEN status = 'APPROVED' THEN 1 ELSE 0 END), 0) AS approved_cnt
+               FROM task_submissions`
+            )
+            .first(),
+          d1
+            .prepare(
+              `SELECT
+                 COALESCE(SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END), 0) AS pending_cnt,
+                 COALESCE(SUM(CASE WHEN status = 'PAID' THEN 1 ELSE 0 END), 0) AS paid_cnt,
+                 COALESCE(SUM(CASE WHEN status = 'PAID' THEN COALESCE(requested_amount_paise, amount_paise, 0) ELSE 0 END), 0) AS paid_paise
+               FROM withdrawal_requests`
+            )
+            .first(),
+          d1
+            .prepare(
+              `SELECT
+                 COUNT(*) AS total_refs,
+                 COALESCE(SUM(CASE WHEN funnel_status = 'REWARD_SETTLED' OR status = 'QUALIFIED' THEN 1 ELSE 0 END), 0) AS qualified_refs
+               FROM referrals`
+            )
+            .first(),
+          d1.prepare(`SELECT COUNT(*) AS cnt FROM device_change_requests WHERE status = 'PENDING'`).first().catch(() => ({ cnt: 0 })),
           d1
             .prepare(
               `SELECT
@@ -6014,31 +6455,50 @@ export default {
             )
             .first(),
           d1.prepare(`SELECT * FROM ledger_accounts WHERE owner_type = 'SYSTEM'`).all(),
+          d1
+            .prepare(
+              `SELECT lt.*, u.first_name, u.username, u.telegram_id
+               FROM ledger_transactions lt
+               LEFT JOIN users u ON u.id = lt.user_id
+               ORDER BY lt.created_at DESC
+               LIMIT 100`
+            )
+            .all(),
           d1.prepare(`SELECT * FROM tasks WHERE deleted_at IS NULL ORDER BY created_at DESC`).all(),
           d1
             .prepare(
-              `SELECT ts.*, u.first_name, u.last_name, u.username, u.telegram_id, u.risk_score, u.risk_tier,
-                      t.title AS task_title, t.category AS task_category, t.reward_paise
+              `SELECT ts.*, u.first_name, u.last_name, u.username, u.telegram_id, u.risk_score, u.risk_tier, u.device_verified,
+                      COALESCE(t.title, ts.task_id) AS task_title,
+                      COALESCE(t.category, 'CUSTOM_TASK') AS task_category,
+                      COALESCE(t.reward_paise, ts.reward_paise_locked, ts.reward_paise, 0) AS reward_paise
                FROM task_submissions ts
-               JOIN users u ON u.id = ts.user_id
-               JOIN tasks t ON t.id = ts.task_id
-               WHERE ts.status = 'PENDING_APPROVAL'
-               ORDER BY ts.submitted_at ASC`
+               LEFT JOIN users u ON u.id = ts.user_id
+               LEFT JOIN tasks t ON t.id = ts.task_id
+               ORDER BY CASE WHEN ts.status = 'PENDING_APPROVAL' THEN 0 ELSE 1 END, ts.submitted_at DESC
+               LIMIT 200`
             )
             .all(),
           d1
             .prepare(
-              `SELECT w.*, u.first_name, u.last_name, u.username, u.telegram_id, u.risk_score, u.risk_tier
+              `SELECT w.*, u.first_name, u.last_name, u.username, u.telegram_id, u.risk_score, u.risk_tier, u.device_verified
                FROM withdrawal_requests w
-               JOIN users u ON u.id = w.user_id
-               WHERE w.status = 'PENDING'
-               ORDER BY w.requested_at ASC`
+               LEFT JOIN users u ON u.id = w.user_id
+               ORDER BY CASE WHEN w.status = 'PENDING' THEN 0 ELSE 1 END, w.requested_at DESC
+               LIMIT 200`
             )
             .all(),
           d1
             .prepare(
-              `SELECT u.*, w.available_paise, w.pending_paise, w.withdrawal_locked_paise, w.lifetime_earned_paise, w.withdrawn_paise,
-                      dp.hardware_signature_hash, dp.platform_os, dp.primary_owner_user_id, dp.family_sharing_mode
+              `SELECT u.*,
+                      COALESCE(w.available_paise, 0) AS available_paise,
+                      COALESCE(w.pending_paise, 0) AS pending_paise,
+                      COALESCE(w.withdrawal_locked_paise, 0) AS withdrawal_locked_paise,
+                      COALESCE(w.lifetime_earned_paise, 0) AS lifetime_earned_paise,
+                      COALESCE(w.withdrawn_paise, 0) AS withdrawn_paise,
+                      dp.hardware_signature_hash, dp.platform_os, dp.primary_owner_user_id, dp.family_sharing_mode,
+                      (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id) AS total_referral_count,
+                      (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id AND (r.funnel_status = 'REWARD_SETTLED' OR r.status = 'QUALIFIED')) AS qualified_referral_count,
+                      (SELECT COUNT(*) FROM task_submissions ts WHERE ts.user_id = u.id AND ts.status = 'APPROVED') AS completed_tasks_count
                FROM users u
                LEFT JOIN user_wallet_summaries w ON w.user_id = u.id
                LEFT JOIN device_profiles dp ON dp.device_id = u.primary_device_id
@@ -6049,11 +6509,11 @@ export default {
           d1
             .prepare(
               `SELECT r.*,
-                      u1.first_name AS referrer_name, u1.username AS referrer_username,
-                      u2.first_name AS referred_name, u2.username AS referred_username
+                      u1.first_name AS referrer_name, u1.username AS referrer_username, u1.telegram_id AS referrer_telegram_id,
+                      u2.first_name AS referred_name, u2.username AS referred_username, u2.telegram_id AS referred_telegram_id
                FROM referrals r
-               JOIN users u1 ON u1.id = r.referrer_user_id
-               JOIN users u2 ON u2.id = r.referred_user_id
+               LEFT JOIN users u1 ON u1.id = r.referrer_user_id
+               LEFT JOIN users u2 ON u2.id = r.referred_user_id
                ORDER BY r.created_at DESC
                LIMIT 100`
             )
@@ -6084,7 +6544,7 @@ export default {
             .prepare(
               `SELECT dcr.*, u.first_name, u.last_name, u.username, u.telegram_id, u.account_status
                FROM device_change_requests dcr
-               JOIN users u ON u.id = dcr.user_id
+               LEFT JOIN users u ON u.id = dcr.user_id
                ORDER BY dcr.created_at DESC`
             )
             .all(),
@@ -6123,10 +6583,14 @@ export default {
           };
         });
 
-        const pendingSubmissions = (pendingSubsRes.results || []).map((s) => ({
+        const allSubmissions = (allSubsRes.results || []).map((s) => ({
           ...s,
           screenshot_proof_urls: JSON.parse(s.screenshot_proof_urls_json || '[]'),
         }));
+        const pendingSubmissions = allSubmissions.filter((s) => s.status === 'PENDING_APPROVAL');
+
+        const allWithdrawals = allWdsRes.results || [];
+        const pendingWithdrawals = allWithdrawals.filter((w) => w.status === 'PENDING');
 
         const allUsers = usersRes.results || [];
         const restrictedDuplicateUsers = allUsers.filter(
@@ -6134,6 +6598,31 @@ export default {
         );
         const allDcr = dcrRes.results || [];
         const pendingDeviceChangeRequests = allDcr.filter((r) => r.status === 'PENDING');
+        const deviceSecurityLogs = (dlogsRes.results || []).map((l) => ({
+          ...l,
+          details: JSON.parse(l.details_json || '{}'),
+        }));
+
+        const totalUsersVal = Number(userSummaryRow?.total_users || 0);
+        const dailyRegsVal = Number(userSummaryRow?.daily_registrations || 0);
+        const activeUsers24hVal = Number(userSummaryRow?.active_users_24h || 0);
+        const inactiveUsersVal = Number(userSummaryRow?.inactive_users || 0);
+        const channelVerifiedVal = Number(userSummaryRow?.channel_verified_users || 0);
+        const deviceVerifiedVal = Number(userSummaryRow?.device_verified_users || 0);
+        const restrictedUsersVal = Number(userSummaryRow?.restricted_users || 0);
+        const pendingSubsVal = Number(subStatsRow?.pending_cnt || 0);
+        const approvedSubsVal = Number(subStatsRow?.approved_cnt || 0);
+        const pendingWdsVal = Number(wdStatsRow?.pending_cnt || 0);
+        const paidWdsVal = Number(wdStatsRow?.paid_cnt || 0);
+        const paidWdsPaiseVal = Math.max(
+          Number(wdStatsRow?.paid_paise || 0),
+          Number(walletSumsRow?.total_withdrawn || 0)
+        );
+        const qualifiedRefsVal = Number(refStatsRow?.qualified_refs || 0);
+        const availLiabilityPaise = Number(walletSumsRow?.total_avail || 0);
+        const pendLiabilityPaise = Number(walletSumsRow?.total_pend || 0);
+        const clearLiabilityPaise = Number(walletSumsRow?.total_clear || 0);
+        const lifetimeEarnedPaise = Number(walletSumsRow?.total_lifetime || 0);
 
         return jsonResponse(
           {
@@ -6143,25 +6632,49 @@ export default {
             proofChannelDiagnostic: {
               configuredChannelId: proofChannelId || null,
               privateInviteLink: OFFICIAL_TELEGRAM_LINKS.privateProofChannelInviteLink,
-              botReady: Boolean(env.TELEGRAM_BOT_TOKEN && proofChannelId),
+              botReady: Boolean(env.TELEGRAM_BOT_TOKEN),
             },
             metrics: {
-              totalUsers: Number(usersCountRow?.cnt || 0),
+              // Snake_case keys expected by AdminControlPanel.tsx
+              total_users: totalUsersVal,
+              daily_registrations: dailyRegsVal,
+              active_users_24h: activeUsers24hVal,
+              inactive_users: inactiveUsersVal,
+              channel_verified_users: channelVerifiedVal,
+              device_verified_users: deviceVerifiedVal,
+              restricted_duplicate_users: restrictedUsersVal,
+              task_completions: approvedSubsVal,
+              successful_referrals: qualifiedRefsVal,
+              pending_submissions: pendingSubsVal,
+              pending_withdrawals: pendingWdsVal,
+              paid_withdrawals: paidWdsVal,
+              liability_available_paise: availLiabilityPaise,
+              liability_pending_paise: pendLiabilityPaise,
+              liability_clearing_paise: clearLiabilityPaise,
+              total_paid_out_paise: paidWdsPaiseVal,
+              // CamelCase aliases for backward compatibility
+              totalUsers: totalUsersVal,
               activeTasksCount: Number(activeTasksCountRow?.cnt || 0),
-              pendingSubmissionsCount: Number(pendingSubsCountRow?.cnt || 0),
-              pendingWithdrawalsCount: Number(pendingWdsCountRow?.cnt || 0),
-              restrictedDuplicateAccountsCount: Number(restrictedCountRow?.cnt || 0),
+              pendingSubmissionsCount: pendingSubsVal,
+              pendingWithdrawalsCount: pendingWdsVal,
+              restrictedDuplicateAccountsCount: restrictedUsersVal,
               pendingDeviceChangeRequestsCount: Number(pendingDcrCountRow?.cnt || 0),
-              totalAvailableLiabilityPaise: Number(walletSumsRow?.total_avail || 0),
-              totalPendingLiabilityPaise: Number(walletSumsRow?.total_pend || 0),
-              totalClearingLiabilityPaise: Number(walletSumsRow?.total_clear || 0),
-              totalLifetimeEarnedPaise: Number(walletSumsRow?.total_lifetime || 0),
-              totalWithdrawnPaise: Number(walletSumsRow?.total_withdrawn || 0),
+              totalAvailableLiabilityPaise: availLiabilityPaise,
+              totalPendingLiabilityPaise: pendLiabilityPaise,
+              totalClearingLiabilityPaise: clearLiabilityPaise,
+              totalLifetimeEarnedPaise: lifetimeEarnedPaise,
+              totalWithdrawnPaise: paidWdsPaiseVal,
             },
             systemLedgerAccounts: ledgerAccountsRes.results || [],
+            ledger: {
+              chartOfAccounts: ledgerAccountsRes.results || [],
+              recentLedgerTransactions: recentLedgerTxsRes.results || [],
+            },
             tasks,
+            submissions: allSubmissions,
             pendingSubmissions,
-            pendingWithdrawals: pendingWdsRes.results || [],
+            withdrawals: allWithdrawals,
+            pendingWithdrawals,
             users: allUsers,
             referrals: refsRes.results || [],
             spinSlices: spinRes.results || [],
@@ -6179,15 +6692,15 @@ export default {
               permissions: JSON.parse(a.permissions_json || '{}'),
             })),
             backups: backupsRes.results || [],
+            deviceProfiles: deviceProfilesRes.results || [],
+            deviceChangeRequests: allDcr,
+            deviceSecurityLogs,
             deviceSecurity: {
               restrictedDuplicateUsers,
               deviceProfiles: deviceProfilesRes.results || [],
               pendingDeviceChangeRequests,
               deviceChangeRequests: allDcr,
-              deviceSecurityLogs: (dlogsRes.results || []).map((l) => ({
-                ...l,
-                details: JSON.parse(l.details_json || '{}'),
-              })),
+              deviceSecurityLogs,
             },
           },
           200,
@@ -6201,66 +6714,101 @@ export default {
           return jsonResponse({ ok: false, error: auth.error }, auth.error.status, request);
         }
 
-        const search = (url.searchParams.get('search') || '').trim();
+        const rawSearch = (url.searchParams.get('search') || '').trim();
+        const cleanSearch = rawSearch.replace(/^@/, '').trim();
         const filter = (url.searchParams.get('filter') || 'ALL').trim().toUpperCase();
         const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10));
-        const pageSize = Math.min(100, Math.max(5, parseInt(url.searchParams.get('pageSize') || '20', 10)));
+        const pageSize = Math.min(100, Math.max(5, parseInt(url.searchParams.get('pageSize') || '15', 10)));
         const offset = (page - 1) * pageSize;
+        const last24hIso = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
 
         const whereClauses = ['1=1'];
         const params = [];
 
-        if (search) {
+        if (cleanSearch) {
           whereClauses.push(
-            `(u.first_name LIKE ? OR u.username LIKE ? OR u.telegram_id LIKE ? OR u.referral_code LIKE ? OR u.primary_device_id LIKE ?)`
+            `(LOWER(COALESCE(u.first_name, '')) LIKE LOWER(?) OR LOWER(COALESCE(u.username, '')) LIKE LOWER(?) OR u.telegram_id LIKE ? OR LOWER(COALESCE(u.referral_code, '')) LIKE LOWER(?) OR LOWER(COALESCE(u.id, '')) LIKE LOWER(?) OR LOWER(COALESCE(u.primary_device_id, '')) LIKE LOWER(?))`
           );
-          const pat = `%${search}%`;
-          params.push(pat, pat, pat, pat, pat);
+          const pat = `%${cleanSearch}%`;
+          params.push(pat, pat, pat, pat, pat, pat);
         }
 
         if (filter === 'ACTIVE') {
           whereClauses.push(`u.account_status = 'ACTIVE' AND u.risk_tier != 'RESTRICTED'`);
+        } else if (filter === 'INACTIVE') {
+          whereClauses.push(`u.account_status = 'ACTIVE' AND (u.last_active_at IS NULL OR u.last_active_at < '${last24hIso}')`);
+        } else if (filter === 'VERIFIED') {
+          whereClauses.push(`(u.device_verified = 1 OR u.channel_verified = 1)`);
+        } else if (filter === 'UNVERIFIED' || filter === 'UNVERIFIED_DEVICE') {
+          whereClauses.push(`u.device_verified = 0`);
         } else if (filter === 'RESTRICTED' || filter === 'REVIEW_HOLD') {
           whereClauses.push(`(u.account_status != 'ACTIVE' OR u.risk_tier = 'RESTRICTED')`);
-        } else if (filter === 'UNVERIFIED_DEVICE') {
-          whereClauses.push(`u.device_verified = 0`);
         }
 
         const whereSql = whereClauses.join(' AND ');
-        const countRow = await d1
-          .prepare(`SELECT COUNT(*) AS cnt FROM users u WHERE ${whereSql}`)
-          .bind(...params)
-          .first();
-        const totalCount = Number(countRow?.cnt || 0);
+        const [countRow, summaryRow, rowsRes] = await Promise.all([
+          d1
+            .prepare(`SELECT COUNT(*) AS cnt FROM users u WHERE ${whereSql}`)
+            .bind(...params)
+            .first(),
+          d1
+            .prepare(
+              `SELECT
+                 COUNT(*) AS total_users,
+                 COALESCE(SUM(CASE WHEN account_status = 'ACTIVE' AND risk_tier != 'RESTRICTED' THEN 1 ELSE 0 END), 0) AS active_users,
+                 COALESCE(SUM(CASE WHEN account_status = 'ACTIVE' AND (last_active_at IS NULL OR last_active_at < ?) THEN 1 ELSE 0 END), 0) AS inactive_users,
+                 COALESCE(SUM(CASE WHEN device_verified = 1 OR channel_verified = 1 THEN 1 ELSE 0 END), 0) AS verified_users,
+                 COALESCE(SUM(CASE WHEN device_verified = 0 THEN 1 ELSE 0 END), 0) AS unverified_users,
+                 COALESCE(SUM(CASE WHEN account_status != 'ACTIVE' OR risk_tier = 'RESTRICTED' THEN 1 ELSE 0 END), 0) AS restricted_users
+               FROM users`
+            )
+            .bind(last24hIso)
+            .first(),
+          d1
+            .prepare(
+              `SELECT u.*,
+                      COALESCE(w.available_paise, 0) AS available_paise,
+                      COALESCE(w.pending_paise, 0) AS pending_paise,
+                      COALESCE(w.withdrawal_locked_paise, 0) AS withdrawal_locked_paise,
+                      COALESCE(w.lifetime_earned_paise, 0) AS lifetime_earned_paise,
+                      COALESCE(w.withdrawn_paise, 0) AS withdrawn_paise,
+                      (SELECT COUNT(*) FROM task_submissions ts WHERE ts.user_id = u.id AND ts.status = 'APPROVED') AS completed_tasks_count,
+                      (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id) AS total_referral_count,
+                      (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id AND (r.funnel_status = 'REWARD_SETTLED' OR r.status = 'QUALIFIED')) AS qualified_referral_count,
+                      (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id AND (r.funnel_status = 'REWARD_SETTLED' OR r.status = 'QUALIFIED')) AS qualified_referrals_count
+               FROM users u
+               LEFT JOIN user_wallet_summaries w ON w.user_id = u.id
+               WHERE ${whereSql}
+               ORDER BY u.created_at DESC
+               LIMIT ? OFFSET ?`
+            )
+            .bind(...params, pageSize, offset)
+            .all(),
+        ]);
 
-        const rowsRes = await d1
-          .prepare(
-            `SELECT u.*,
-                    COALESCE(w.available_paise, 0) AS available_paise,
-                    COALESCE(w.pending_paise, 0) AS pending_paise,
-                    COALESCE(w.withdrawal_locked_paise, 0) AS withdrawal_locked_paise,
-                    COALESCE(w.lifetime_earned_paise, 0) AS lifetime_earned_paise,
-                    COALESCE(w.withdrawn_paise, 0) AS withdrawn_paise,
-                    (SELECT COUNT(*) FROM task_submissions ts WHERE ts.user_id = u.id AND ts.status = 'APPROVED') AS completed_tasks_count,
-                    (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id AND (r.funnel_status = 'REWARD_SETTLED' OR r.status = 'QUALIFIED')) AS qualified_referrals_count
-             FROM users u
-             LEFT JOIN user_wallet_summaries w ON w.user_id = u.id
-             WHERE ${whereSql}
-             ORDER BY u.created_at DESC
-             LIMIT ? OFFSET ?`
-          )
-          .bind(...params, pageSize, offset)
-          .all();
+        const totalCount = Number(countRow?.cnt || 0);
+        const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
 
         return jsonResponse(
           {
             ok: true,
             users: rowsRes.results || [],
+            summary: {
+              totalUsers: Number(summaryRow?.total_users || 0),
+              activeUsers: Number(summaryRow?.active_users || 0),
+              inactiveUsers: Number(summaryRow?.inactive_users || 0),
+              verifiedUsers: Number(summaryRow?.verified_users || 0),
+              unverifiedUsers: Number(summaryRow?.unverified_users || 0),
+              restrictedUsers: Number(summaryRow?.restricted_users || 0),
+            },
             pagination: {
               totalCount,
+              totalUsers: totalCount,
               page,
               pageSize,
-              totalPages: Math.max(1, Math.ceil(totalCount / pageSize)),
+              totalPages,
+              hasPrevPage: page > 1,
+              hasNextPage: page < totalPages,
             },
           },
           200,

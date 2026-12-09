@@ -1983,7 +1983,14 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
               Achievement Milestones
             </h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {(rewards.achievements || []).map((ach: any) => (
+              {(rewards.achievements || [])
+                .filter(
+                  (ach: any) =>
+                    ach.id !== 'ach_refer_5' &&
+                    ach.code !== 'SQUAD_LEADER' &&
+                    ach.milestone_type !== 'REFERRALS_QUALIFIED'
+                )
+                .map((ach: any) => (
                 <div
                   key={ach.id}
                   className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3"

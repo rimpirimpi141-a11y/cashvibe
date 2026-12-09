@@ -332,6 +332,11 @@ export function getDb() {
      )`
   ).run(SUPER_OWNER_LOGIN_ID);
 
+  // Permanently disable ₹25 referral milestone achievement (ach_refer_5 / SQUAD_LEADER)
+  db.prepare(
+    `UPDATE achievements SET is_active = 0 WHERE id = 'ach_refer_5' OR code = 'SQUAD_LEADER' OR milestone_type = 'REFERRALS_QUALIFIED'`
+  ).run();
+
   dbInstance = db;
   return dbInstance;
 }

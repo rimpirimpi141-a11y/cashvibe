@@ -542,14 +542,22 @@ apiRouter.post('/bot/webhook', (req, res) => {
   const db = getDb();
   const update = req.body || {};
 
-  // Duplicate update protection for Telegram webhook retries
+  // Duplicate update & callback_query protection for Telegram webhook retries / double-taps
+  const dedupKeys = [];
   if (update.update_id !== undefined && update.update_id !== null) {
-    const updateKey = String(update.update_id);
-    if (processedWebhookUpdateIds.has(updateKey)) {
+    dedupKeys.push(`upd:${update.update_id}`);
+  }
+  if (update.callback_query?.id) {
+    dedupKeys.push(`cb:${update.callback_query.id}`);
+  }
+  for (const key of dedupKeys) {
+    if (processedWebhookUpdateIds.has(key)) {
       return res.json({ ok: true, handled: false, status: 'DUPLICATE_UPDATE_IGNORED', updateId: update.update_id });
     }
-    processedWebhookUpdateIds.add(updateKey);
-    if (processedWebhookUpdateIds.size > 1000) {
+  }
+  for (const key of dedupKeys) {
+    processedWebhookUpdateIds.add(key);
+    if (processedWebhookUpdateIds.size > 2000) {
       const oldest = processedWebhookUpdateIds.values().next().value;
       processedWebhookUpdateIds.delete(oldest);
     }
@@ -699,8 +707,12 @@ apiRouter.get('/app/state', (req, res) => {
   const checkinRuleRow = db.prepare("SELECT config_json FROM reward_rules WHERE rule_key = 'daily_checkin_ladder'").get();
   const checkinLadder = checkinRuleRow ? JSON.parse(checkinRuleRow.config_json).days : [];
 
-  // Achievements
-  const allAchievements = db.prepare('SELECT * FROM achievements WHERE is_active = 1').all();
+  // Achievements (Referral ₹25 milestone ach_refer_5 / SQUAD_LEADER permanently excluded)
+  const allAchievements = db
+    .prepare(
+      "SELECT * FROM achievements WHERE is_active = 1 AND id != 'ach_refer_5' AND code != 'SQUAD_LEADER' AND milestone_type != 'REFERRALS_QUALIFIED'"
+    )
+    .all();
   const claimedAchIds = new Set(
     db
       .prepare('SELECT achievement_id FROM user_achievements WHERE user_id = ?')
@@ -708,14 +720,12 @@ apiRouter.get('/app/state', (req, res) => {
       .map((r) => r.achievement_id)
   );
   const approvedTaskCount = submissions.filter((s) => s.status === 'APPROVED').length;
-  const qualifiedRefCount = referrals.filter((r) => r.funnel_status === 'REWARD_SETTLED').length;
 
   const achievements = allAchievements.map((a) => {
     let currentProgress = 0;
     if (a.milestone_type === 'EARNINGS_PAISE') currentProgress = wallet.lifetime_earned_paise;
     if (a.milestone_type === 'CHECKIN_STREAK') currentProgress = user.checkin_streak_days;
     if (a.milestone_type === 'TASKS_COMPLETED') currentProgress = approvedTaskCount;
-    if (a.milestone_type === 'REFERRALS_QUALIFIED') currentProgress = qualifiedRefCount;
 
     return {
       ...a,
@@ -2346,8 +2356,12 @@ apiRouter.post('/rewards/achievements/:achievementId/claim', (req, res) => {
   if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
   if (!assertUserEligibleForRewards(user, res)) return;
 
-  const ach = db.prepare('SELECT * FROM achievements WHERE id = ? AND is_active = 1').get(req.params.achievementId);
-  if (!ach) return res.status(404).json({ ok: false, error: { code: 'NOT_FOUND', message: 'Achievement not found.' } });
+  const ach = db
+    .prepare(
+      "SELECT * FROM achievements WHERE id = ? AND is_active = 1 AND id != 'ach_refer_5' AND code != 'SQUAD_LEADER' AND milestone_type != 'REFERRALS_QUALIFIED'"
+    )
+    .get(req.params.achievementId);
+  if (!ach) return res.status(404).json({ ok: false, error: { code: 'NOT_FOUND', message: 'Achievement not found or disabled.' } });
 
   const alreadyClaimed = db.prepare('SELECT * FROM user_achievements WHERE user_id = ? AND achievement_id = ?').get(user.id, ach.id);
   if (alreadyClaimed) {
@@ -3111,9 +3125,10 @@ apiRouter.get('/admin/users', requireAdminPermission('users.view'), (req, res) =
   const params = [];
 
   if (searchRaw) {
-    const likePattern = `%${searchRaw}%`;
+    const cleanHandle = searchRaw.replace(/^@+/, '').trim();
+    const likePattern = `%${cleanHandle || searchRaw}%`;
     whereClauses.push(
-      `(u.telegram_id LIKE ? OR LOWER(u.username) LIKE LOWER(?) OR LOWER(u.first_name) LIKE LOWER(?) OR LOWER(u.last_name) LIKE LOWER(?) OR LOWER(u.first_name || ' ' || COALESCE(u.last_name, '')) LIKE LOWER(?) OR LOWER(u.referral_code) LIKE LOWER(?))`
+      `(u.telegram_id LIKE ? OR LOWER(COALESCE(u.username, '')) LIKE LOWER(?) OR LOWER(COALESCE(u.first_name, '')) LIKE LOWER(?) OR LOWER(COALESCE(u.last_name, '')) LIKE LOWER(?) OR LOWER(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')) LIKE LOWER(?) OR LOWER(COALESCE(u.referral_code, '')) LIKE LOWER(?))`
     );
     params.push(likePattern, likePattern, likePattern, likePattern, likePattern, likePattern);
   }

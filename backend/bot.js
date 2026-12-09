@@ -309,9 +309,13 @@ export function processCashVibeBotInteraction(
       .prepare(`
         SELECT u.*,
                COALESCE(w.available_paise, 0) AS avail_paise,
+               COALESCE(w.pending_paise, 0) AS pend_paise,
                COALESCE(w.lifetime_earned_paise, 0) AS earned_paise,
                COALESCE(w.withdrawn_paise, 0) AS wd_paise,
-               (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id) AS ref_count
+               (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id) AS ref_count,
+               (SELECT COUNT(*) FROM referrals r WHERE r.referrer_user_id = u.id AND (r.funnel_status = 'REWARD_SETTLED' OR r.status = 'QUALIFIED')) AS qualified_ref_count,
+               (SELECT COUNT(*) FROM task_submissions ts WHERE ts.user_id = u.id AND ts.status = 'APPROVED') AS approved_tasks_count,
+               (SELECT COUNT(*) FROM user_reward_claims rc WHERE rc.user_id = u.id) AS reward_claims_count
         FROM users u
         LEFT JOIN user_wallet_summaries w ON w.user_id = u.id
         ORDER BY u.created_at DESC
@@ -324,10 +328,11 @@ export function processCashVibeBotInteraction(
       const uname = u.username ? `@${u.username}` : 'no_username';
       const devBadge = u.device_verified ? '✅ Verified' : '⚠️ Unverified';
       return (
-        `*${rank}. ${u.first_name || 'Earner'}* (${uname})\n` +
+        `*${rank}. ${u.first_name || 'Earner'}* (\`${uname}\`)\n` +
         `   ├ 🆔 \`${u.telegram_id}\` | 🛡️ ${devBadge}\n` +
-        `   ├ 💰 Bal: \`${formatPaiseToRupees(u.avail_paise)}\` | Earned: \`${formatPaiseToRupees(u.earned_paise)}\`\n` +
-        `   └ 👥 Refs: *${u.ref_count || 0}* | 🕒 Joined: ${formatIstDateTime(u.created_at)}`
+        `   ├ 💰 Bal: \`${formatPaiseToRupees(u.avail_paise)}\` (Pend: \`${formatPaiseToRupees(u.pend_paise)}\`)\n` +
+        `   ├ 📈 Earned: \`${formatPaiseToRupees(u.earned_paise)}\` (Tasks: *${u.approved_tasks_count || 0}* | Bonuses: *${u.reward_claims_count || 0}* | W/D: \`${formatPaiseToRupees(u.wd_paise)}\`)\n` +
+        `   └ 👥 Referrals: *${u.qualified_ref_count || 0} Qualified / ${u.ref_count || 0} Invited* | 🕒 ${formatIstDateTime(u.created_at)}`
       );
     });
 
@@ -772,10 +777,27 @@ function buildStyledInlineKeyboardMarkup(rows, appUrl) {
   return inline_keyboard.length > 0 ? { inline_keyboard } : null;
 }
 
+const processedGrammyUpdates = new Map();
+
+function isDuplicateGrammyInteraction(key, ttlMs = 60000) {
+  if (!key) return false;
+  const now = Date.now();
+  const prev = processedGrammyUpdates.get(key);
+  if (prev && now - prev < ttlMs) return true;
+  processedGrammyUpdates.set(key, now);
+  if (processedGrammyUpdates.size > 2000) {
+    for (const [k, ts] of processedGrammyUpdates.entries()) {
+      if (now - ts > ttlMs) processedGrammyUpdates.delete(k);
+    }
+  }
+  return false;
+}
+
 export function createCashVibeGrammyBot(token, db, appUrl = MINI_APP_DIRECT_LINK) {
   const bot = new Bot(token);
 
   bot.on('message:text', async (ctx) => {
+    if (isDuplicateGrammyInteraction(`upd:${ctx.update.update_id}`)) return;
     const text = ctx.message.text || '';
     const startPayload = text.startsWith('/start ') ? text.slice(7).trim() : '';
     const response = processCashVibeBotInteraction(db, {
@@ -811,6 +833,17 @@ export function createCashVibeGrammyBot(token, db, appUrl = MINI_APP_DIRECT_LINK
   });
 
   bot.on('callback_query:data', async (ctx) => {
+    // 1. Immediately clear loading spinner on Telegram button (<100ms)
+    await ctx.answerCallbackQuery().catch(() => {});
+
+    // 2. Deduplicate by update_id, callback_query.id, and rapid double-taps within 2.5s
+    const cbKey = ctx.callbackQuery?.id ? `cb:${ctx.callbackQuery.id}` : `upd:${ctx.update.update_id}`;
+    const tapBucket = Math.floor(Date.now() / 2500);
+    const tapKey = `tap:${ctx.from.id}:${ctx.callbackQuery.data}:${tapBucket}`;
+    if (isDuplicateGrammyInteraction(cbKey) || isDuplicateGrammyInteraction(tapKey, 2500)) {
+      return;
+    }
+
     const response = processCashVibeBotInteraction(db, {
       telegramId: ctx.from.id,
       username: ctx.from.username,
@@ -823,7 +856,6 @@ export function createCashVibeGrammyBot(token, db, appUrl = MINI_APP_DIRECT_LINK
       ? ADMIN_BOT_REPLY_KEYBOARD
       : getPersistentBotReplyKeyboard(Boolean(response.isAdmin));
 
-    await ctx.answerCallbackQuery();
     await ctx.reply(response.text, {
       parse_mode: 'Markdown',
       reply_markup: inlineMarkup || replyKb

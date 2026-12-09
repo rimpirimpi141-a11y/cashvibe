@@ -956,10 +956,12 @@ VALUES
     ('scratch_silver', 'Vibe Gold Scratch', 200, 600, 20, 1, 1),
     ('scratch_gold', 'Royal Diamond Scratch', 600, 1500, 5, 1, 1);
 
--- 5.7 Achievements & Milestone Catalog
+-- 5.7 Achievements & Milestone Catalog (Referral ₹25 milestone removed for safe referral economics)
 INSERT OR IGNORE INTO achievements (id, code, title, description, badge_icon, milestone_type, target_value, reward_paise, is_active)
 VALUES
     ('ach_first_task', 'FIRST_VIBE', 'First Vibe Earner', 'Complete your first verified task', 'Zap', 'TASKS_COMPLETED', 1, 200, 1),
     ('ach_streak_7', 'STREAK_MASTER', '7-Day Streak Master', 'Check in for 7 consecutive days', 'Flame', 'CHECKIN_STREAK', 7, 500, 1),
-    ('ach_refer_5', 'SQUAD_LEADER', 'Squad Leader', 'Invite 5 friends who complete their first task', 'Users', 'REFERRALS_QUALIFIED', 5, 2500, 1),
     ('ach_earn_500', 'PRO_EARNER', '₹500 Club', 'Reach ₹500 in lifetime verified earnings', 'Trophy', 'EARNINGS_PAISE', 50000, 1500, 1);
+
+UPDATE achievements SET is_active = 0 WHERE id = 'ach_refer_5' OR code = 'SQUAD_LEADER' OR milestone_type = 'REFERRALS_QUALIFIED';
+

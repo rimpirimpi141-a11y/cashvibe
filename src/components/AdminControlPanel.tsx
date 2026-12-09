@@ -212,6 +212,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   const [userPageSize, setUserPageSize] = useState(10);
   const [paginatedUsersData, setPaginatedUsersData] = useState<any | null>(null);
   const [loadingUsers, setLoadingUsers] = useState(false);
+  const [withdrawalSearchQuery, setWithdrawalSearchQuery] = useState('');
 
   // Device Security Review Notes
   const [deviceReviewNotes, setDeviceReviewNotes] = useState<Record<string, string>>({});
@@ -2930,15 +2931,20 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                         2,
                         Number(bundle?.platformConfig?.minReferralsForWithdrawal ?? 2)
                       );
-                      const qualifiedRefs = Number(u.qualified_referral_count ?? 0);
-                      const totalRefs = Number(u.total_referral_count ?? 0);
+                      const qualifiedRefs = Number(
+                        u.qualified_referral_count ?? u.qualified_referrals_count ?? 0
+                      );
+                      const totalRefs = Number(
+                        u.total_referral_count ?? u.referrals_count ?? 0
+                      );
                       const isVerifiedAll =
                         u.device_verified === 1 &&
                         u.discussion_group_verified === 1 &&
                         u.updates_channel_verified === 1;
                       const canWalletAdjust =
                         currentAdmin.isSuperOwner ||
-                        Boolean(currentAdmin.permissions?.['users.wallet_adjust']);
+                        Boolean(currentAdmin.permissions?.['users.wallet_adjust']) ||
+                        Boolean(currentAdmin.permissions?.canManageUsers);
 
                       return (
                         <tr key={u.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
@@ -3082,17 +3088,45 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
         {/* SECTION 7: WITHDRAWAL PAYOUT MANAGEMENT */}
         {activeSection === 'withdrawals' && (
           <div className="space-y-4">
-            {(bundle?.withdrawals || []).map((w: any) => (
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display font-bold text-base">Withdrawal & Wallet Payout Queue</h2>
+                <p className="text-xs text-slate-500">
+                  Search withdrawal requests by Telegram ID, @username, name, or UPI VPA.
+                </p>
+              </div>
+              <input
+                type="text"
+                value={withdrawalSearchQuery}
+                onChange={(e) => setWithdrawalSearchQuery(e.target.value)}
+                placeholder="Search by Telegram ID or @username..."
+                className="w-full sm:w-72 px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-xs"
+              />
+            </div>
+
+            {(bundle?.withdrawals || [])
+              .filter((w: any) => {
+                const q = withdrawalSearchQuery.trim().replace(/^@+/, '').toLowerCase();
+                if (!q) return true;
+                return (
+                  String(w.telegram_id || '').toLowerCase().includes(q) ||
+                  String(w.username || '').toLowerCase().includes(q) ||
+                  String(w.first_name || '').toLowerCase().includes(q) ||
+                  String(w.upi_vpa || '').toLowerCase().includes(q) ||
+                  String(w.id || '').toLowerCase().includes(q)
+                );
+              })
+              .map((w: any) => (
               <div
                 key={w.id}
                 className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4"
               >
                 <div className="space-y-1">
                   <div className="text-xs font-mono text-indigo-600 dark:text-indigo-400">
-                    {w.status} · Requested {formatShortDate(w.requested_at)}
+                    {w.status} · Telegram ID: {w.telegram_id || 'N/A'} · Requested {formatShortDate(w.requested_at)}
                   </div>
                   <div className="font-display font-bold text-base">
-                    {w.first_name} (@{w.username}) — Payout:{' '}
+                    {w.first_name} (@{w.username || 'user'}) — Payout:{' '}
                     <span className="font-mono text-emerald-600">
                       {formatPaise(w.net_payout_paise)}
                     </span>{' '}
