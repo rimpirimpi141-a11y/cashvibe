@@ -304,21 +304,54 @@ function assertUserEligibleForRewards(user, res) {
   return true;
 }
 
+const ADMIN_PERMISSION_ALIASES = {
+  manage_tasks: ['canManageTasks'],
+  canManageTasks: ['manage_tasks'],
+  approve_submissions: ['canApproveTaskProofs', 'canVerifySubmissions'],
+  canApproveTaskProofs: ['approve_submissions', 'canVerifySubmissions'],
+  manage_withdrawals: ['canProcessWithdrawals'],
+  canProcessWithdrawals: ['manage_withdrawals'],
+  manage_users: ['canManageUsers', 'canFreezeUsers'],
+  canManageUsers: ['manage_users', 'canFreezeUsers'],
+  manage_referrals: ['canManageReferrals'],
+  canManageReferrals: ['manage_referrals'],
+  manage_spins: ['canManageRewardsAndProbability', 'canManageSpins'],
+  canManageRewardsAndProbability: ['manage_spins', 'canManageSpins'],
+  manage_broadcasts: ['canBroadcastMessages', 'canManageBroadcasts'],
+  canBroadcastMessages: ['manage_broadcasts', 'canManageBroadcasts'],
+  manage_security: ['canManageDeviceWhitelist', 'canManageSecurity'],
+  canManageDeviceWhitelist: ['manage_security', 'canManageSecurity'],
+  manage_admins: ['canCreateSubAdmins', 'canEditSystemSettings'],
+  canCreateSubAdmins: ['manage_admins'],
+  canEditSystemSettings: ['manage_admins'],
+  view_audit_logs: ['canViewAuditLogs'],
+  canViewAuditLogs: ['view_audit_logs'],
+};
+
 function requireAdminPermission(permissionFlag = null, requireSuperOwner = false) {
   return (req, res, next) => {
     const db = getDb();
-    const token = req.headers['x-admin-session-token'];
-    if (!token) {
-      return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Admin session token required.' } });
+    const rawHeader = req.headers['x-admin-session-token'];
+    const authHeader = req.headers['authorization'] || '';
+    const bearerToken = String(authHeader).startsWith('Bearer ') ? String(authHeader).slice(7).trim() : '';
+    const token = String(rawHeader || bearerToken || '').trim();
+    if (!token || !/^cv_adm_[a-f0-9]{32,96}$/i.test(token)) {
+      return res.status(401).json({
+        ok: false,
+        error: { code: 'UNAUTHORIZED', message: 'Valid admin session token (Password + TOTP 2FA verified) required.' },
+      });
     }
 
-    const tokenHash = crypto.createHash('sha256').update(String(token)).digest('hex');
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
     const session = db
-      .prepare('SELECT * FROM admin_sessions WHERE token_hash = ? AND totp_verified = 1 AND expires_at > ?')
+      .prepare('SELECT * FROM admin_sessions WHERE token_hash = ? AND totp_verified = 1 AND revoked_at IS NULL AND expires_at > ?')
       .get(tokenHash, Date.now());
 
     if (!session) {
-      return res.status(401).json({ ok: false, error: { code: 'SESSION_EXPIRED', message: 'Admin session expired or 2FA not verified.' } });
+      return res.status(401).json({
+        ok: false,
+        error: { code: 'SESSION_EXPIRED', message: 'Admin session expired, revoked, or 2FA not verified.' },
+      });
     }
 
     const admin = db.prepare("SELECT * FROM admin_users WHERE id = ? AND status = 'ACTIVE'").get(session.admin_id);
@@ -326,19 +359,35 @@ function requireAdminPermission(permissionFlag = null, requireSuperOwner = false
       return res.status(403).json({ ok: false, error: { code: 'ADMIN_SUSPENDED', message: 'Admin account is not active.' } });
     }
 
-    if (requireSuperOwner && admin.is_super_owner !== 1) {
+    if (isSetupRequiredHash(admin.password_hash) || !isValidBase32TotpSecret(admin.totp_secret)) {
+      return res.status(403).json({
+        ok: false,
+        error: { code: 'ADMIN_CREDENTIALS_INCOMPLETE', message: 'Admin password and TOTP authenticator must be fully configured.' },
+      });
+    }
+
+    if (requireSuperOwner && Number(admin.is_super_owner) !== 1) {
       return res.status(403).json({
         ok: false,
         error: { code: 'SUPER_OWNER_REQUIRED', message: 'This action is restricted exclusively to the permanent Super Owner.' },
       });
     }
 
-    const perms = JSON.parse(admin.permissions_json || '{}');
-    if (permissionFlag && admin.is_super_owner !== 1 && !perms[permissionFlag]) {
-      return res.status(403).json({
-        ok: false,
-        error: { code: 'INSUFFICIENT_PERMISSION', message: `Only authorized roles with "${permissionFlag}" permission can perform this action.` },
-      });
+    let perms = {};
+    try {
+      perms = JSON.parse(admin.permissions_json || '{}');
+    } catch {
+      perms = {};
+    }
+    if (permissionFlag && Number(admin.is_super_owner) !== 1) {
+      const aliases = ADMIN_PERMISSION_ALIASES[permissionFlag] || [];
+      const hasPerm = Boolean(perms[permissionFlag]) || aliases.some((alias) => Boolean(perms[alias]));
+      if (!hasPerm) {
+        return res.status(403).json({
+          ok: false,
+          error: { code: 'INSUFFICIENT_PERMISSION', message: `Only authorized roles with "${permissionFlag}" permission can perform this action.` },
+        });
+      }
     }
 
     req.adminUser = admin;
@@ -2592,66 +2641,27 @@ apiRouter.post('/wallet/withdraw', (req, res) => {
 apiRouter.get('/admin/auth/setup-status', async (req, res) => {
   const db = getDb();
   const owner = db
-    .prepare('SELECT id, email, username, telegram_id, role_name, is_super_owner, password_hash, totp_secret, totp_enabled FROM admin_users WHERE is_super_owner = 1')
+    .prepare('SELECT id, role_name, is_super_owner, password_hash, totp_secret, totp_enabled FROM admin_users WHERE is_super_owner = 1')
     .get();
 
   if (!owner) {
     return res.status(500).json({ ok: false, error: { code: 'SUPER_OWNER_MISSING', message: 'Super Owner record not found.' } });
   }
 
-  let activeTotpSecret = String(owner.totp_secret || '').trim();
-  let hasValidTotpSecret = isValidBase32TotpSecret(activeTotpSecret);
-
-  if (
-    !hasValidTotpSecret &&
-    (String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:') || !isSetupRequiredHash(owner.password_hash))
-  ) {
-    activeTotpSecret = generateRandomBase32Secret(20);
-    hasValidTotpSecret = true;
-    db.prepare(`UPDATE admin_users SET totp_secret = ?, totp_enabled = 0, updated_at = ? WHERE id = ? AND is_super_owner = 1`).run(
-      activeTotpSecret,
-      Date.now(),
-      owner.id
-    );
-  }
-
-  const requiresInitialSetup =
-    isSetupRequiredHash(owner.password_hash) ||
-    !hasValidTotpSecret ||
-    Number(owner.totp_enabled) === 0;
-
-  let pendingQrCodeDataUrl = null;
-  let pendingManualEntryKey = null;
-  let pendingOtpauthUri = null;
-  if (
-    hasValidTotpSecret &&
-    (String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:') ||
-      (!isSetupRequiredHash(owner.password_hash) && Number(owner.totp_enabled) === 0))
-  ) {
-    pendingOtpauthUri = buildOtpAuthUri({
-      loginId: owner.username || SUPER_OWNER_LOGIN_ID,
-      secret: activeTotpSecret,
-      issuer: 'CashVibe',
-    });
-    pendingQrCodeDataUrl = await QRCode.toDataURL(pendingOtpauthUri, {
-      width: 220,
-      margin: 1,
-      errorCorrectionLevel: 'M',
-    });
-    pendingManualEntryKey = activeTotpSecret;
-  }
+  // SECURITY: Never mutate admin_users or leak TOTP secrets/QR codes or login identifiers from an unauthenticated GET endpoint.
+  const hasValidPassword = !isSetupRequiredHash(owner.password_hash);
+  const hasValidTotpSecret = isValidBase32TotpSecret(owner.totp_secret);
+  const requiresInitialSetup = !hasValidPassword || !hasValidTotpSecret;
 
   res.json({
     ok: true,
     requiresInitialSetup,
     requiresSetupToken: false,
-    pendingQrCodeDataUrl,
-    pendingManualEntryKey,
-    pendingOtpauthUri,
+    pendingQrCodeDataUrl: null,
+    pendingManualEntryKey: null,
+    pendingOtpauthUri: null,
     superOwner: {
-      loginIdentifier: owner.username || SUPER_OWNER_LOGIN_ID,
-      telegramId: owner.telegram_id || SUPER_OWNER_TELEGRAM_ID,
-      roleName: owner.role_name,
+      roleName: owner.role_name || 'SUPER_OWNER',
     },
   });
 });
@@ -2663,16 +2673,17 @@ apiRouter.post('/admin/auth/setup-initialize', async (req, res) => {
     return res.status(500).json({ ok: false, error: { code: 'SUPER_OWNER_MISSING', message: 'Super Owner record not found.' } });
   }
 
+  // Once a real password hash and a valid RFC 4648 Base32 TOTP secret exist,
+  // permanently block unauthenticated setup-initialize so no one can ever overwrite credentials.
   if (
     !isSetupRequiredHash(owner.password_hash) &&
-    Number(owner.totp_enabled) === 1 &&
     isValidBase32TotpSecret(owner.totp_secret)
   ) {
     return res.status(403).json({
       ok: false,
       error: {
         code: 'SETUP_ALREADY_COMPLETED',
-        message: 'Initial Super Owner password and TOTP setup has already been completed and locked.',
+        message: 'Initial Super Owner password and TOTP setup has already been completed and locked. Please sign in with your Password and 6-digit Authenticator code.',
       },
     });
   }
@@ -2681,7 +2692,6 @@ apiRouter.post('/admin/auth/setup-initialize', async (req, res) => {
     loginIdentifier = '',
     telegramId = '',
     newPassword = '',
-    regenerateSecret = false,
   } = req.body || {};
 
   if (
@@ -2692,7 +2702,7 @@ apiRouter.post('/admin/auth/setup-initialize', async (req, res) => {
       ok: false,
       error: {
         code: 'INVALID_LOGIN_IDENTIFIER',
-        message: `Login identifier must match the configured Super Owner ID (${owner.username}).`,
+        message: 'Login identifier does not match the configured Super Owner ID.',
       },
     });
   }
@@ -2702,7 +2712,7 @@ apiRouter.post('/admin/auth/setup-initialize', async (req, res) => {
       ok: false,
       error: {
         code: 'INVALID_SUPER_OWNER_TELEGRAM_ID',
-        message: 'Telegram ID must match the configured permanent Super Owner Telegram ID (8670903515).',
+        message: 'Telegram ID does not match the configured permanent Super Owner Telegram ID.',
       },
     });
   }
@@ -2717,12 +2727,9 @@ apiRouter.post('/admin/auth/setup-initialize', async (req, res) => {
     });
   }
 
-  const shouldReuseValidSecret =
-    !regenerateSecret &&
-    String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:') &&
-    isValidBase32TotpSecret(owner.totp_secret);
-
-  const freshTotpSecret = shouldReuseValidSecret
+  // NEVER overwrite an existing valid TOTP secret or an already-configured password hash
+  const existingTotpValid = isValidBase32TotpSecret(owner.totp_secret);
+  const freshTotpSecret = existingTotpValid
     ? String(owner.totp_secret).trim()
     : generateRandomBase32Secret(20);
 
@@ -2732,22 +2739,23 @@ apiRouter.post('/admin/auth/setup-initialize', async (req, res) => {
     issuer: 'CashVibe',
   });
 
-  // Render QR code locally on server (zero external network requests, never leaks TOTP secret to third parties)
   const qrCodeDataUrl = await QRCode.toDataURL(otpauthUri, {
     width: 220,
     margin: 1,
     errorCorrectionLevel: 'M',
   });
 
-  const pendingPasswordHash = `PENDING_TOTP_CONFIRM:${hashPassword(newPassword)}`;
+  const nextPasswordHash = isSetupRequiredHash(owner.password_hash)
+    ? `PENDING_TOTP_CONFIRM:${hashPassword(newPassword)}`
+    : owner.password_hash;
+
   db.prepare(`
     UPDATE admin_users
     SET password_hash = ?,
         totp_secret = ?,
-        totp_enabled = 0,
         updated_at = ?
     WHERE id = ? AND is_super_owner = 1
-  `).run(pendingPasswordHash, freshTotpSecret, Date.now(), owner.id);
+  `).run(nextPasswordHash, freshTotpSecret, Date.now(), owner.id);
 
   res.json({
     ok: true,
@@ -2769,16 +2777,27 @@ apiRouter.post('/admin/auth/setup-confirm-totp', (req, res) => {
     return res.status(500).json({ ok: false, error: { code: 'SUPER_OWNER_MISSING', message: 'Super Owner record not found.' } });
   }
 
-  const isPendingHash = String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:');
-  const hasFinalizedPasswordWithoutTotp =
-    !isSetupRequiredHash(owner.password_hash) && Number(owner.totp_enabled) === 0;
+  if (
+    !String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:') &&
+    Number(owner.totp_enabled) === 1 &&
+    !isSetupRequiredHash(owner.password_hash) &&
+    isValidBase32TotpSecret(owner.totp_secret)
+  ) {
+    return res.status(403).json({
+      ok: false,
+      error: {
+        code: 'SETUP_ALREADY_COMPLETED',
+        message: 'Initial setup is already locked. Please sign in through the standard Password + TOTP login screen.',
+      },
+    });
+  }
 
-  if (!isPendingHash && !hasFinalizedPasswordWithoutTotp) {
+  if (isSetupRequiredHash(owner.password_hash)) {
     return res.status(400).json({
       ok: false,
       error: {
         code: 'NO_PENDING_SETUP',
-        message: 'Please generate your initial password and TOTP QR code first.',
+        message: 'Please configure your initial password first.',
       },
     });
   }
@@ -2788,14 +2807,33 @@ apiRouter.post('/admin/auth/setup-confirm-totp', (req, res) => {
       ok: false,
       error: {
         code: 'INVALID_TOTP_SECRET_STATE',
-        message: 'No valid Base32 TOTP secret is active. Please click "Generate New TOTP Secret & QR Code" first.',
+        message: 'No valid Base32 TOTP secret is active.',
       },
     });
   }
 
-  const { totpCode = '' } = req.body || {};
+  const { password = '', totpCode = '' } = req.body || {};
+  if (!String(password || '').trim()) {
+    return res.status(401).json({
+      ok: false,
+      error: {
+        code: 'PASSWORD_REQUIRED',
+        message: 'Your Super Owner password is required alongside the 6-digit TOTP code to confirm setup.',
+      },
+    });
+  }
+  if (!verifyPassword(password, owner.password_hash)) {
+    return res.status(401).json({
+      ok: false,
+      error: {
+        code: 'INVALID_PASSWORD',
+        message: 'Invalid Super Owner password.',
+      },
+    });
+  }
+
   const cleanTotpCode = String(totpCode || '').replace(/[\s-]/g, '');
-  if (!verifyTotpCode(owner.totp_secret, cleanTotpCode)) {
+  if (!/^\d{6}$/.test(cleanTotpCode) || !verifyTotpCode(owner.totp_secret, cleanTotpCode)) {
     return res.status(401).json({
       ok: false,
       error: {
@@ -2806,6 +2844,7 @@ apiRouter.post('/admin/auth/setup-confirm-totp', (req, res) => {
     });
   }
 
+  const isPendingHash = String(owner.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:');
   const finalizedPasswordHash = isPendingHash
     ? String(owner.password_hash).slice('PENDING_TOTP_CONFIRM:'.length)
     : String(owner.password_hash);
@@ -2866,23 +2905,31 @@ apiRouter.post('/admin/auth/setup-confirm-totp', (req, res) => {
 apiRouter.post('/admin/auth/login', (req, res) => {
   const db = getDb();
   const { emailOrUsername = '', password = '', totpCode = '' } = req.body || {};
-  const cleanIdentity = String(emailOrUsername).trim().toLowerCase();
+  const loginInput = String(emailOrUsername || '').trim();
   const cleanTotpCode = String(totpCode || '').replace(/[\s-]/g, '');
 
-  const admin = db
-    .prepare('SELECT * FROM admin_users WHERE LOWER(email) = ? OR LOWER(username) = ? OR telegram_id = ?')
-    .get(cleanIdentity, cleanIdentity, String(emailOrUsername).trim());
-
-  if (!admin || admin.status !== 'ACTIVE') {
-    return res.status(401).json({ ok: false, error: { code: 'INVALID_CREDENTIALS', message: 'Invalid admin login identifier or account suspended.' } });
+  if (!loginInput || !String(password || '') || !/^\d{6}$/.test(cleanTotpCode)) {
+    return res.status(400).json({
+      ok: false,
+      error: {
+        code: 'MISSING_CREDENTIALS_OR_2FA',
+        message: 'Admin login strictly requires your login identifier, password, and a valid 6-digit TOTP authenticator code.',
+      },
+    });
   }
 
-  const isPendingPassword = String(admin.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:');
-  const hasValidPassword = isPendingPassword || !isSetupRequiredHash(admin.password_hash);
+  // SECURITY: Never match admin login solely by telegram_id; strictly match email or username
+  const admin = db
+    .prepare('SELECT * FROM admin_users WHERE (LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?)) AND status = \'ACTIVE\' LIMIT 1')
+    .get(loginInput, loginInput);
+
+  if (!admin || admin.status !== 'ACTIVE') {
+    return res.status(401).json({ ok: false, error: { code: 'INVALID_CREDENTIALS', message: 'Invalid admin login credentials.' } });
+  }
+
+  const hasValidPassword = !isSetupRequiredHash(admin.password_hash);
   const hasValidTotp = isValidBase32TotpSecret(admin.totp_secret);
 
-  // If password_hash or totp_secret is uninitialized or still holds a placeholder like CHANGE_ME_TOTP_SECRET_16CHARS,
-  // guide the Super Owner directly to the 2-step setup panel
   if (!hasValidPassword || !hasValidTotp) {
     return res.status(403).json({
       ok: false,
@@ -2913,6 +2960,7 @@ apiRouter.post('/admin/auth/login', (req, res) => {
   }
 
   const now = Date.now();
+  const isPendingPassword = String(admin.password_hash || '').startsWith('PENDING_TOTP_CONFIRM:');
   if (isPendingPassword || Number(admin.totp_enabled) !== 1) {
     const finalizedHash = isPendingPassword
       ? String(admin.password_hash).slice('PENDING_TOTP_CONFIRM:'.length)
@@ -2974,6 +3022,9 @@ apiRouter.post('/admin/auth/login', (req, res) => {
 // ============================================================================
 // 7. ADMIN CONTROL PANEL ENDPOINTS (TASK BUILDER, REWARD SETTINGS, DEVICE GUARD)
 // ============================================================================
+
+// Centralized router-level guard: every /api/v1/admin/* endpoint outside /admin/auth/* requires a verified server-side 2FA session
+apiRouter.use('/admin', requireAdminPermission());
 
 apiRouter.get('/admin/dashboard-bundle', requireAdminPermission(), (req, res) => {
   const db = getDb();
@@ -3291,11 +3342,15 @@ apiRouter.get('/admin/users/:userId/detail', requireAdminPermission('users.view'
   const userRow = db
     .prepare(`
       SELECT u.*,
+             w.available_account_id,
+             w.pending_account_id,
+             w.clearing_account_id,
              COALESCE(w.available_paise, 0) AS available_paise,
              COALESCE(w.pending_paise, 0) AS pending_paise,
              COALESCE(w.withdrawal_locked_paise, 0) AS withdrawal_locked_paise,
              COALESCE(w.lifetime_earned_paise, 0) AS lifetime_earned_paise,
              COALESCE(w.withdrawn_paise, 0) AS withdrawn_paise,
+             COALESCE(w.lifetime_withdrawn_paise, w.withdrawn_paise, 0) AS total_withdrawn_paise,
              dp.hardware_signature_hash, dp.platform_os, dp.primary_owner_user_id
       FROM users u
       LEFT JOIN user_wallet_summaries w ON w.user_id = u.id
@@ -3309,33 +3364,37 @@ apiRouter.get('/admin/users/:userId/detail', requireAdminPermission('users.view'
   }
 
   const uid = userRow.id;
+  const availAcctId = userRow.available_account_id || `acct_avail_${uid}`;
+  const pendAcctId = userRow.pending_account_id || `acct_pend_${uid}`;
+  const clearAcctId = userRow.clearing_account_id || `acct_clear_${uid}`;
+
   const earningRows = db
     .prepare(`
       SELECT lt.transaction_type,
              COUNT(*) AS tx_count,
-             COALESCE(SUM(le.amount_paise), 0) AS total_paise
-      FROM ledger_transactions lt
-      JOIN ledger_entries le ON le.transaction_id = lt.id
-      JOIN ledger_accounts la ON la.id = le.account_id
-      WHERE lt.user_id = ?
-        AND la.account_type = 'USER_AVAILABLE'
+             COALESCE(SUM(le.credit_paise), 0) AS total_paise
+      FROM ledger_entries le
+      JOIN ledger_transactions lt ON lt.id = le.transaction_id
+      WHERE le.account_id = ?
         AND le.entry_side = 'CREDIT'
         AND lt.transaction_type != 'WITHDRAWAL_REJECT_REFUND'
       GROUP BY lt.transaction_type
     `)
-    .all(uid);
+    .all(availAcctId);
 
   const sources = {
     tasksPaise: 0,
     tasksCount: 0,
     referralsPaise: 0,
     referralsCount: 0,
+    dailyCheckinPaise: 0,
     checkinPaise: 0,
     checkinCount: 0,
     spinWheelPaise: 0,
     spinWheelCount: 0,
     scratchCardPaise: 0,
     scratchCardCount: 0,
+    giftCodesPaise: 0,
     giftCodePaise: 0,
     giftCodeCount: 0,
     achievementsPaise: 0,
@@ -3355,6 +3414,7 @@ apiRouter.get('/admin/users/:userId/detail', requireAdminPermission('users.view'
       sources.referralsPaise += paise;
       sources.referralsCount += cnt;
     } else if (tType.includes('CHECKIN')) {
+      sources.dailyCheckinPaise += paise;
       sources.checkinPaise += paise;
       sources.checkinCount += cnt;
     } else if (tType.includes('SPIN')) {
@@ -3364,6 +3424,7 @@ apiRouter.get('/admin/users/:userId/detail', requireAdminPermission('users.view'
       sources.scratchCardPaise += paise;
       sources.scratchCardCount += cnt;
     } else if (tType.includes('GIFT')) {
+      sources.giftCodesPaise += paise;
       sources.giftCodePaise += paise;
       sources.giftCodeCount += cnt;
     } else if (tType.includes('ACHIEVEMENT')) {
@@ -3376,8 +3437,26 @@ apiRouter.get('/admin/users/:userId/detail', requireAdminPermission('users.view'
   }
 
   const transactions = db
-    .prepare('SELECT id, transaction_type, reference_type, reference_id, description, total_amount_paise, status, created_at FROM ledger_transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 60')
-    .all(uid);
+    .prepare(`
+      SELECT lt.id,
+             lt.transaction_type,
+             lt.reference_type,
+             lt.reference_id,
+             lt.description,
+             lt.total_amount_paise,
+             le.entry_side,
+             le.debit_paise,
+             le.credit_paise,
+             le.running_account_balance_paise,
+             lt.created_at
+      FROM ledger_entries le
+      JOIN ledger_transactions lt ON lt.id = le.transaction_id
+      WHERE le.account_id IN (?, ?, ?)
+      GROUP BY lt.id
+      ORDER BY le.created_at DESC
+      LIMIT 30
+    `)
+    .all(availAcctId, pendAcctId, clearAcctId);
 
   const submissions = db
     .prepare(`
@@ -3386,7 +3465,7 @@ apiRouter.get('/admin/users/:userId/detail', requireAdminPermission('users.view'
       LEFT JOIN tasks t ON t.id = ts.task_id
       WHERE ts.user_id = ?
       ORDER BY ts.submitted_at DESC
-      LIMIT 30
+      LIMIT 25
     `)
     .all(uid)
     .map((s) => ({
@@ -3397,17 +3476,21 @@ apiRouter.get('/admin/users/:userId/detail', requireAdminPermission('users.view'
 
   const referrals = db
     .prepare(`
-      SELECT r.*, u2.first_name AS referred_name, u2.username AS referred_username, u2.telegram_id AS referred_telegram_id
+      SELECT r.*,
+             u2.first_name AS referred_first_name,
+             u2.first_name AS referred_name,
+             u2.username AS referred_username,
+             u2.telegram_id AS referred_telegram_id
       FROM referrals r
       LEFT JOIN users u2 ON u2.id = r.referred_user_id
       WHERE r.referrer_user_id = ?
       ORDER BY r.created_at DESC
-      LIMIT 30
+      LIMIT 25
     `)
     .all(uid);
 
   const withdrawals = db
-    .prepare('SELECT * FROM withdrawal_requests WHERE user_id = ? ORDER BY requested_at DESC LIMIT 25')
+    .prepare('SELECT * FROM withdrawal_requests WHERE user_id = ? ORDER BY requested_at DESC LIMIT 20')
     .all(uid);
 
   res.json({

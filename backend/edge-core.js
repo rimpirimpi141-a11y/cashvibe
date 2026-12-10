@@ -323,13 +323,15 @@ export function isSetupRequiredHash(storedHash) {
     trimmed.startsWith('SETUP_REQUIRED') ||
     trimmed.startsWith('CHANGE_ME') ||
     trimmed.startsWith('PLACEHOLDER') ||
-    trimmed.startsWith('PENDING_TOTP_CONFIRM:') ||
     trimmed.startsWith('$2b$12$CashVibe')
   ) {
     return true;
   }
-  const isValidPbkdf2 = /^pbkdf2_sha256\$\d+\$[a-fA-F0-9]+\$[a-fA-F0-9]+$/.test(trimmed);
-  const isValidSha256Hex = /^[a-fA-F0-9]{64}$/.test(trimmed);
+  const normalized = trimmed.startsWith('PENDING_TOTP_CONFIRM:')
+    ? trimmed.slice('PENDING_TOTP_CONFIRM:'.length).trim()
+    : trimmed;
+  const isValidPbkdf2 = /^pbkdf2_sha256\$\d+\$[a-fA-F0-9]+\$[a-fA-F0-9]+$/.test(normalized);
+  const isValidSha256Hex = /^[a-fA-F0-9]{64}$/.test(normalized);
   return !isValidPbkdf2 && !isValidSha256Hex;
 }
 

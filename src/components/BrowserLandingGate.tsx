@@ -59,12 +59,6 @@ export const BrowserLandingGate: React.FC<BrowserLandingGateProps> = ({
             <a href={supportGroupUrl} target="_blank" rel="noreferrer" className="hover:text-emerald-600 transition-colors whitespace-nowrap shrink-0">
               Support Group
             </a>
-            <button
-              onClick={onOpenAdminPanel}
-              className="hover:text-purple-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Admin Console
-            </button>
           </nav>
 
           <div className="flex items-center gap-3 shrink-0">
@@ -200,15 +194,8 @@ export const BrowserLandingGate: React.FC<BrowserLandingGateProps> = ({
                 </div>
               </div>
 
-              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
-                <span className="text-slate-500 dark:text-slate-400">Are you a platform administrator?</span>
-                <button
-                  onClick={onOpenAdminPanel}
-                  className="font-semibold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 cursor-pointer"
-                >
-                  <Lock className="w-3.5 h-3.5" />
-                  Open Protected Admin Panel (/admin)
-                </button>
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                <span>Protected by cryptographic Telegram authentication & device verification</span>
               </div>
             </div>
           </div>

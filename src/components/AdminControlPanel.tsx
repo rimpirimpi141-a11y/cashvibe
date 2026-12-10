@@ -81,8 +81,8 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   const [currentAdmin, setCurrentAdmin] = useState<any | null>(null);
   const [activeSection, setActiveSection] = useState<AdminSection>('overview');
 
-  // Login & One-Time Super Owner Setup Form State (Zero hardcoded passwords or TOTP secrets)
-  const [emailOrUsername, setEmailOrUsername] = useState('cashbibe@334356');
+  // Login & One-Time Super Owner Setup Form State (Zero hardcoded identifiers, passwords, or TOTP secrets)
+  const [emailOrUsername, setEmailOrUsername] = useState('');
   const [password, setPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
@@ -90,7 +90,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   // Secure First-Run Super Owner Password & TOTP QR Provisioning State
   const [requiresInitialSetup, setRequiresInitialSetup] = useState(false);
   const [requiresSetupToken, setRequiresSetupToken] = useState(false);
-  const [setupTelegramId, setSetupTelegramId] = useState('8670903515');
+  const [setupTelegramId, setSetupTelegramId] = useState('');
   const [setupNewPassword, setSetupNewPassword] = useState('');
   const [setupTokenInput, setSetupTokenInput] = useState('');
   const [setupQrDataUrl, setSetupQrDataUrl] = useState<string | null>(null);
@@ -261,21 +261,11 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       if (data.ok) {
         setRequiresInitialSetup(Boolean(data.requiresInitialSetup));
         setRequiresSetupToken(Boolean(data.requiresSetupToken));
-        if (data.pendingQrCodeDataUrl && isValidClientBase32Key(data.pendingManualEntryKey)) {
-          setSetupQrDataUrl(data.pendingQrCodeDataUrl);
-          setSetupManualBase32Key(data.pendingManualEntryKey.trim());
-          setSetupOtpauthUri(data.pendingOtpauthUri || null);
-        } else {
-          setSetupQrDataUrl(null);
-          setSetupManualBase32Key(null);
-          setSetupOtpauthUri(null);
-        }
-        if (data.superOwner?.loginIdentifier) {
-          setEmailOrUsername(data.superOwner.loginIdentifier);
-        }
-        if (data.superOwner?.telegramId) {
-          setSetupTelegramId(data.superOwner.telegramId);
-        }
+        // Never hydrate QR code or TOTP secret from unauthenticated setup-status;
+        // always require Step 1 credentials + password before generating/displaying QR.
+        setSetupQrDataUrl(null);
+        setSetupManualBase32Key(null);
+        setSetupOtpauthUri(null);
       }
     } catch {
       // Ignore network error during boot
@@ -429,18 +419,27 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
   const handleConfirmSuperOwnerTotpSetup = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanCode = setupConfirmTotpCode.replace(/\D/g, '').slice(0, 6);
+    if (!setupNewPassword || setupNewPassword.length < 8) {
+      showToast('Please enter your Super Owner password first.', 'error');
+      return;
+    }
+    if (!/^\d{6}$/.test(cleanCode)) {
+      showToast('Please enter the 6-digit code from your Authenticator app.', 'error');
+      return;
+    }
     setAuthLoading(true);
     try {
-      const cleanCode = setupConfirmTotpCode.replace(/\D/g, '').slice(0, 6);
       const res = await apiFetch('/api/v1/admin/auth/setup-confirm-totp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          password: setupNewPassword,
           totpCode: cleanCode,
         }),
       });
       const data = await res.json();
-      if (data.ok) {
+      if (data.ok && data.sessionToken && data.admin) {
         setRequiresInitialSetup(false);
         setSetupQrDataUrl(null);
         setSetupManualBase32Key(null);
@@ -461,16 +460,29 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmedLogin = emailOrUsername.trim();
+    const cleanCode = totpCode.replace(/\D/g, '').slice(0, 6);
+    if (!trimmedLogin) {
+      showToast('Admin login identifier is required.', 'error');
+      return;
+    }
+    if (!password) {
+      showToast('Admin password is required.', 'error');
+      return;
+    }
+    if (!/^\d{6}$/.test(cleanCode)) {
+      showToast('A valid 6-digit TOTP Authenticator code is required.', 'error');
+      return;
+    }
     setAuthLoading(true);
     try {
-      const cleanCode = totpCode.replace(/\D/g, '').slice(0, 6);
       const res = await apiFetch('/api/v1/admin/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ emailOrUsername: emailOrUsername.trim(), password, totpCode: cleanCode }),
+        body: JSON.stringify({ emailOrUsername: trimmedLogin, password, totpCode: cleanCode }),
       });
       const data = await res.json();
-      if (data.ok) {
+      if (data.ok && data.sessionToken && data.admin) {
         setPassword('');
         setTotpCode('');
         setSessionToken(data.sessionToken);
@@ -1028,7 +1040,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
           <div className="flex items-center justify-between">
             <div>
               <div className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">
-                Protected Browser Route (/admin) · Super Owner Telegram ID: 8670903515
+                Protected Browser Route (/admin) · Password + RFC 6238 TOTP 2FA Required
               </div>
               <h1 className="font-display text-2xl font-extrabold text-slate-900 dark:text-white">
                 CashVibe Admin Control Panel
@@ -1228,9 +1240,11 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                 </label>
                 <input
                   type="text"
+                  required
+                  autoComplete="username"
                   value={emailOrUsername}
                   onChange={(e) => setEmailOrUsername(e.target.value)}
-                  placeholder="cashbibe@334356"
+                  placeholder="Enter admin username or email"
                   className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono"
                 />
               </div>
@@ -1241,6 +1255,8 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                 </label>
                 <input
                   type="password"
+                  required
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Enter your admin password"
@@ -1254,7 +1270,9 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                 </label>
                 <input
                   type="text"
+                  required
                   inputMode="numeric"
+                  pattern="\d{6}"
                   maxLength={6}
                   value={totpCode}
                   onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
