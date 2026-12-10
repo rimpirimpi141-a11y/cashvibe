@@ -120,7 +120,7 @@ export default function App() {
           !stateJson.ok &&
           !window.location.pathname.startsWith('/admin')
         ) {
-          setSurface('BROWSER_GATE');
+          setSurface((prev) => (prev === 'ADMIN_PANEL' ? 'ADMIN_PANEL' : 'BROWSER_GATE'));
         }
       }
     } catch (err) {

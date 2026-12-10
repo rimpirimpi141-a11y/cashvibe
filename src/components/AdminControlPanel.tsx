@@ -234,6 +234,16 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   const [adjustRupees, setAdjustRupees] = useState('10');
   const [adjustReason, setAdjustReason] = useState('Goodwill promotional bonus');
 
+  // Submission Proof Review Queue Search, Filter & Fullscreen Preview State
+  const [proofSearchQuery, setProofSearchQuery] = useState('');
+  const [proofStatusFilter, setProofStatusFilter] = useState<string>('ALL');
+  const [previewProofModalSub, setPreviewProofModalSub] = useState<any | null>(null);
+
+  // User Detail Modal (Earning Sources Breakdown & Full D1 History)
+  const [selectedUserDetail, setSelectedUserDetail] = useState<any | null>(null);
+  const [loadingUserDetail, setLoadingUserDetail] = useState(false);
+  const [userDetailTab, setUserDetailTab] = useState<'EARNINGS' | 'TRANSACTIONS' | 'SUBMISSIONS' | 'REFERRALS' | 'WITHDRAWALS'>('EARNINGS');
+
   const isValidClientBase32Key = (key: unknown): key is string => {
     if (typeof key !== 'string') return false;
     const trimmed = key.trim();
@@ -633,7 +643,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       thumbnailUrl: taskThumbnailUrl,
       category: taskCategory,
       verificationType: taskVerification,
-      proofRequirement: taskProofRequirement === 'NONE' ? 'NONE' : 'PHOTO',
+      proofRequirement: taskProofRequirement === 'NONE' ? 'NONE' : taskProofRequirement,
       proofInstructions: taskProofInstructions,
       tutorialVideoUrl: cleanTutorialUrl || null,
       rewardPaise,
@@ -669,7 +679,6 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       showToast(data.message, 'success');
       resetTaskBuilderForm();
       await fetchAdminBundle();
-      await onRefreshGlobal();
     } else {
       showToast(data.error?.message || 'Could not save task', 'error');
     }
@@ -685,7 +694,6 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     if (data.ok) {
       showToast(data.message, 'success');
       await fetchAdminBundle();
-      await onRefreshGlobal();
     } else {
       showToast(data.error?.message || 'Status update failed', 'error');
     }
@@ -772,7 +780,6 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       showToast(data.message, 'success');
       setConfirmSaveRewards(false);
       await fetchAdminBundle();
-      await onRefreshGlobal();
     } else {
       showToast(data.error?.message || 'Failed to save reward settings', 'error');
     }
@@ -802,7 +809,6 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     if (data.ok) {
       showToast(data.message, 'success');
       await fetchAdminBundle();
-      await onRefreshGlobal();
     } else {
       showToast(data.error?.message || 'Could not review duplicate account', 'error');
     }
@@ -827,7 +833,6 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     if (data.ok) {
       showToast(data.message, 'success');
       await fetchAdminBundle();
-      await onRefreshGlobal();
     } else {
       showToast(data.error?.message || 'Could not process device change request', 'error');
     }
@@ -847,10 +852,52 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     const data = await res.json();
     if (data.ok) {
       showToast(data.message, 'success');
-      await fetchAdminBundle();
-      await onRefreshGlobal();
+      setBundle((prev: any) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          submissions: (prev.submissions || []).map((s: any) =>
+            s.id === subId
+              ? {
+                  ...s,
+                  status: decision === 'APPROVE' ? 'APPROVED' : 'REJECTED',
+                  reviewed_at: Date.now(),
+                }
+              : s
+          ),
+        };
+      });
+      if (previewProofModalSub?.id === subId) {
+        setPreviewProofModalSub((prev: any) =>
+          prev
+            ? {
+                ...prev,
+                status: decision === 'APPROVE' ? 'APPROVED' : 'REJECTED',
+              }
+            : null
+        );
+      }
     } else {
       showToast(data.error?.message || 'Action failed', 'error');
+    }
+  };
+
+  const handleOpenUserDetail = async (userId: string) => {
+    if (!sessionToken) return;
+    setLoadingUserDetail(true);
+    setUserDetailTab('EARNINGS');
+    try {
+      const res = await apiFetch(`/api/v1/admin/users/${encodeURIComponent(userId)}/detail`, {
+        headers: { 'x-admin-session-token': sessionToken },
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setSelectedUserDetail(data);
+      } else {
+        showToast(data.error?.message || 'Failed to load user details', 'error');
+      }
+    } finally {
+      setLoadingUserDetail(false);
     }
   };
 
@@ -869,7 +916,6 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     if (data.ok) {
       showToast(data.message, 'success');
       await fetchAdminBundle();
-      await onRefreshGlobal();
     } else {
       showToast(data.error?.message || 'Payout action failed', 'error');
     }
@@ -937,7 +983,6 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       showToast(data.message, 'success');
       setAdjustUserId(null);
       await fetchAdminBundle();
-      await onRefreshGlobal();
     } else {
       showToast(data.error?.message || 'Adjustment failed', 'error');
     }
@@ -1754,11 +1799,12 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                     Proof Submission Requirement
                   </label>
                   <select
-                    value={taskProofRequirement === 'NONE' ? 'NONE' : 'PHOTO'}
+                    value={taskProofRequirement || 'PHOTO'}
                     onChange={(e) => setTaskProofRequirement(e.target.value as any)}
                     className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold"
                   >
-                    <option value="PHOTO">Device Image Upload (Private Telegram Storage)</option>
+                    <option value="PHOTO">Screenshot / Image Proof (Device Image Upload)</option>
+                    <option value="VIDEO">Video Proof (Screen Recording / Video Upload)</option>
                     <option value="NONE">No Proof Required (Auto Verification)</option>
                   </select>
                 </div>
@@ -2007,17 +2053,17 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
           </div>
         )}
 
-        {/* SECTION 3: SUBMISSION PROOF REVIEW QUEUE (PRIVATE TELEGRAM PROOF STORAGE ARCHITECTURE) */}
+        {/* SECTION 3: SUBMISSION PROOF REVIEW QUEUE (SEARCH, INLINE IMAGE/VIDEO PREVIEW, APPROVE & REJECT) */}
         {activeSection === 'submissions' && (
           <div className="space-y-4">
             <div className="p-4 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="space-y-0.5">
                 <div className="font-display font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                   <Send className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                  Private Telegram Proof Storage Queue
+                  Task Proof Review Queue (Screenshot &amp; Video Proofs)
                 </div>
                 <div className="text-slate-600 dark:text-slate-300">
-                  User proof screenshots are posted automatically by the CashVibe Bot to the private Telegram storage channel. Click <strong>&ldquo;View Proof on Telegram&rdquo;</strong> to inspect the exact channel post, then Approve or Reject below.
+                  Search by Unique Submission ID (<code className="font-mono font-bold">PRF-...</code>), Telegram ID, @username, or task title. View the screenshot image or video recording directly below and Approve or Reject.
                 </div>
               </div>
               {bundle?.platformConfig?.discoveredProofChannelId && (
@@ -2027,141 +2073,289 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
               )}
             </div>
 
-            {(bundle?.submissions || []).map((sub: any) => (
-              <div
-                key={sub.id}
-                className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row items-start justify-between gap-6"
-              >
-                <div className="space-y-3 flex-1 w-full">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-                      <span
-                        className={`px-2.5 py-0.5 rounded-lg font-bold ${
-                          sub.status === 'APPROVED'
-                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                            : sub.status === 'REJECTED'
-                            ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                            : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                        }`}
-                      >
-                        {sub.status}
-                      </span>
-                      <span className="text-slate-500">
-                        Submission ID: <strong className="text-slate-800 dark:text-slate-200">{sub.id}</strong>
-                      </span>
-                      <span className="text-slate-400">·</span>
-                      <span className="text-slate-500">
-                        Submitted: <strong>{formatShortDate(sub.submitted_at)}</strong>
-                      </span>
-                    </div>
+            {/* Proof Search & Status Filter Bar */}
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+              <div className="relative flex-1 min-w-[240px]">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={proofSearchQuery}
+                  onChange={(e) => setProofSearchQuery(e.target.value)}
+                  placeholder="Search by Submission ID (PRF-...), Telegram ID, @username, or Task Title..."
+                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                {['ALL', 'PENDING_APPROVAL', 'APPROVED', 'REJECTED'].map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setProofStatusFilter(st)}
+                    className={`px-3 py-1.5 rounded-xl font-semibold cursor-pointer ${
+                      proofStatusFilter === st
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {st === 'PENDING_APPROVAL' ? 'PENDING' : st}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-                    <span
-                      className={`px-2.5 py-0.5 rounded-lg font-mono text-[11px] font-semibold ${
-                        sub.proof_storage_status === 'FAILED_TELEGRAM_UPLOAD'
-                          ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
-                          : 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
-                      }`}
-                    >
-                      Telegram Storage: {sub.proof_storage_status || 'STORED'}
-                    </span>
-                  </div>
+            {(bundle?.submissions || [])
+              .filter((sub: any) => {
+                if (proofStatusFilter !== 'ALL' && sub.status !== proofStatusFilter) return false;
+                const q = proofSearchQuery.trim().replace(/^@+/, '').toLowerCase();
+                if (!q) return true;
+                return (
+                  String(sub.id || '').toLowerCase().includes(q) ||
+                  String(sub.telegram_id || '').toLowerCase().includes(q) ||
+                  String(sub.username || '').toLowerCase().includes(q) ||
+                  String(sub.first_name || '').toLowerCase().includes(q) ||
+                  String(sub.task_title || '').toLowerCase().includes(q) ||
+                  String(sub.task_id || '').toLowerCase().includes(q)
+                );
+              })
+              .map((sub: any) => {
+                const isVideoProof =
+                  sub.proof_type === 'VIDEO' ||
+                  Boolean(sub.video_proof_url) ||
+                  sub.task_proof_requirement === 'VIDEO';
+                const mediaSrc =
+                  sub.proof_media_url ||
+                  sub.video_proof_url ||
+                  (Array.isArray(sub.screenshots) && sub.screenshots[0]) ||
+                  (sub.telegram_file_id ? `/api/v1/public/proof-media/${encodeURIComponent(sub.id)}` : '');
 
-                  <div>
-                    <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
-                      {sub.task_title} — Escrow Reward:{' '}
-                      <span className="font-mono text-emerald-600 dark:text-emerald-400">
-                        {formatPaise(sub.reward_paise_locked)}
-                      </span>
-                    </h3>
-                    <div className="mt-1 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs text-slate-600 dark:text-slate-300">
+                return (
+                  <div
+                    key={sub.id}
+                    className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row items-start justify-between gap-6"
+                  >
+                    <div className="space-y-3 flex-1 w-full">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                          <span
+                            className={`px-2.5 py-0.5 rounded-lg font-bold ${
+                              sub.status === 'APPROVED'
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : sub.status === 'REJECTED'
+                                ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                                : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                            }`}
+                          >
+                            {sub.status}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold">
+                            ID: {sub.id}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold">
+                            {isVideoProof ? '🎥 VIDEO PROOF' : '📸 IMAGE PROOF'}
+                          </span>
+                          <span className="text-slate-500">
+                            Submitted: <strong>{formatShortDate(sub.submitted_at)}</strong>
+                          </span>
+                        </div>
+
+                        <span
+                          className={`px-2.5 py-0.5 rounded-lg font-mono text-[11px] font-semibold ${
+                            sub.proof_storage_status === 'FAILED_TELEGRAM_UPLOAD'
+                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                              : 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+                          }`}
+                        >
+                          Storage: {sub.proof_storage_status || 'STORED'}
+                        </span>
+                      </div>
+
                       <div>
-                        User: <strong>{sub.first_name} {sub.last_name || ''}</strong> ({sub.username ? `@${sub.username}` : 'No username'})
+                        <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
+                          {sub.task_title} — Escrow Reward:{' '}
+                          <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                            {formatPaise(sub.reward_paise_locked)}
+                          </span>
+                        </h3>
+                        <div className="mt-1 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs text-slate-600 dark:text-slate-300">
+                          <div>
+                            User: <strong>{sub.first_name} {sub.last_name || ''}</strong> ({sub.username ? `@${sub.username}` : 'No username'})
+                          </div>
+                          <div className="font-mono">
+                            Telegram ID: <strong>{sub.telegram_id}</strong> · Risk: <strong>{sub.risk_tier || 'LOW'}</strong>
+                          </div>
+                          <div className="font-mono">
+                            Task ID: <strong>{sub.task_id}</strong> ({sub.task_category})
+                          </div>
+                        </div>
                       </div>
-                      <div className="font-mono">
-                        Telegram ID: <strong>{sub.telegram_id}</strong> · Risk: <strong>{sub.risk_tier || 'LOW'}</strong>
-                      </div>
-                      <div className="font-mono">
-                        Task ID: <strong>{sub.task_id}</strong> ({sub.task_category})
-                      </div>
-                    </div>
-                  </div>
 
-                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700 text-xs font-mono space-y-1">
-                    <div>
-                      <span className="text-slate-500">User Proof Note:</span> &ldquo;{sub.user_notes || 'Completed task steps'}&rdquo;
-                    </div>
-                    {sub.telegram_message_id && (
-                      <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-4 gap-y-1">
-                        <span>Channel Chat ID: <strong>{sub.telegram_chat_id}</strong></span>
-                        <span>Message ID: <strong>#{sub.telegram_message_id}</strong></span>
-                        {sub.telegram_file_id && (
-                          <span className="truncate max-w-xs">File ID: <strong>{sub.telegram_file_id}</strong></span>
+                      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700 text-xs font-mono space-y-1">
+                        <div>
+                          <span className="text-slate-500">User Proof Note:</span> &ldquo;{sub.user_notes || 'Completed task steps'}&rdquo;
+                        </div>
+                        {sub.telegram_message_id && (
+                          <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-4 gap-y-1">
+                            <span>Channel Chat ID: <strong>{sub.telegram_chat_id}</strong></span>
+                            <span>Message ID: <strong>#{sub.telegram_message_id}</strong></span>
+                          </div>
                         )}
                       </div>
+
+                      {sub.status === 'PENDING_APPROVAL' && (
+                        <div className="pt-1 flex flex-wrap items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => handleReviewSubmission(sub.id, 'APPROVE')}
+                            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-4 h-4" />
+                            Approve &amp; Release {formatPaise(sub.reward_paise_locked)}
+                          </button>
+                          <input
+                            type="text"
+                            value={rejectReasons[sub.id] || ''}
+                            onChange={(e) =>
+                              setRejectReasons({ ...rejectReasons, [sub.id]: e.target.value })
+                            }
+                            placeholder="Rejection reason (if rejecting)..."
+                            className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleReviewSubmission(sub.id, 'REJECT')}
+                            className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <XCircle className="w-4 h-4" />
+                            Reject &amp; Reverse Escrow
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Right Column: Direct Inline Screenshot Image / Video Proof Preview */}
+                    <div className="w-full lg:w-72 p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 shrink-0 flex flex-col justify-between space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                          {isVideoProof ? 'Video Proof Player' : 'Screenshot Proof Preview'}
+                        </span>
+                        {mediaSrc && (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewProofModalSub({ ...sub, isVideoProof, mediaSrc })}
+                            className="text-[11px] font-bold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                          >
+                            Enlarge ↗
+                          </button>
+                        )}
+                      </div>
+
+                      {mediaSrc ? (
+                        isVideoProof ? (
+                          <video
+                            src={mediaSrc}
+                            controls
+                            preload="metadata"
+                            className="w-full max-h-48 rounded-xl bg-slate-950 border border-slate-300 dark:border-slate-700 object-contain"
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewProofModalSub({ ...sub, isVideoProof, mediaSrc })}
+                            className="w-full overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-900/5 cursor-pointer group relative"
+                          >
+                            <img
+                              src={mediaSrc}
+                              alt={`Proof ${sub.id}`}
+                              loading="lazy"
+                              className="w-full max-h-48 object-contain mx-auto group-hover:scale-[1.02] transition-transform"
+                            />
+                          </button>
+                        )
+                      ) : (
+                        <div className="w-full py-6 px-3 rounded-xl bg-slate-200/70 dark:bg-slate-700/50 text-slate-500 dark:text-slate-400 font-mono text-[11px] text-center">
+                          No Media File Attached
+                        </div>
+                      )}
+
+                      {sub.telegram_message_link && (
+                        <a
+                          href={sub.telegram_message_link}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="w-full py-2 px-3 rounded-xl bg-slate-200/80 dark:bg-slate-700/70 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-bold text-[11px] flex items-center justify-center gap-1.5"
+                        >
+                          <Send className="w-3 h-3" />
+                          Open Telegram Channel Post
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+
+            {/* Fullscreen Lightbox Modal for Screenshot / Video Proof Inspection */}
+            {previewProofModalSub && (
+              <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-3xl w-full p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
+                  <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
+                    <div>
+                      <div className="font-display font-bold text-base text-slate-900 dark:text-white">
+                        Proof Inspection — {previewProofModalSub.id}
+                      </div>
+                      <div className="text-xs text-slate-500 font-mono">
+                        Task: {previewProofModalSub.task_title} · User: {previewProofModalSub.first_name} (@{previewProofModalSub.username || 'no_username'}) · TG ID: {previewProofModalSub.telegram_id}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewProofModalSub(null)}
+                      className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 font-bold text-xs cursor-pointer"
+                    >
+                      Close ✕
+                    </button>
+                  </div>
+
+                  <div className="bg-slate-950 rounded-xl p-2 flex items-center justify-center">
+                    {previewProofModalSub.isVideoProof ? (
+                      <video
+                        src={previewProofModalSub.mediaSrc}
+                        controls
+                        autoPlay
+                        className="max-h-[65vh] w-full rounded-lg object-contain"
+                      />
+                    ) : (
+                      <img
+                        src={previewProofModalSub.mediaSrc}
+                        alt={previewProofModalSub.id}
+                        className="max-h-[65vh] w-auto rounded-lg object-contain mx-auto"
+                      />
                     )}
                   </div>
 
-                  {sub.status === 'PENDING_APPROVAL' && (
-                    <div className="pt-1 flex flex-wrap items-center gap-3">
+                  {previewProofModalSub.status === 'PENDING_APPROVAL' && (
+                    <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
                       <button
-                        onClick={() => handleReviewSubmission(sub.id, 'APPROVE')}
+                        type="button"
+                        onClick={() => handleReviewSubmission(previewProofModalSub.id, 'APPROVE')}
                         className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                       >
                         <CheckCircle2 className="w-4 h-4" />
-                        Approve & Release {formatPaise(sub.reward_paise_locked)}
+                        Approve &amp; Release {formatPaise(previewProofModalSub.reward_paise_locked)}
                       </button>
-                      <input
-                        type="text"
-                        value={rejectReasons[sub.id] || ''}
-                        onChange={(e) =>
-                          setRejectReasons({ ...rejectReasons, [sub.id]: e.target.value })
-                        }
-                        placeholder="Rejection reason (if rejecting)..."
-                        className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
-                      />
                       <button
-                        onClick={() => handleReviewSubmission(sub.id, 'REJECT')}
+                        type="button"
+                        onClick={() => handleReviewSubmission(previewProofModalSub.id, 'REJECT')}
                         className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                       >
                         <XCircle className="w-4 h-4" />
-                        Reject & Reverse Escrow
+                        Reject &amp; Reverse Escrow
                       </button>
-                    </div>
-                  )}
-                </div>
-
-                {/* Right Column: View Proof on Telegram Action Card (No direct binary/image rendering) */}
-                <div className="w-full lg:w-64 p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 shrink-0 flex flex-col justify-between space-y-3">
-                  <div className="space-y-1">
-                    <div className="text-[11px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-                      Private Channel Proof
-                    </div>
-                    <div className="text-xs text-slate-600 dark:text-slate-300">
-                      {sub.telegram_message_link
-                        ? `Stored in private Telegram channel (Post #${sub.telegram_message_id || 'N/A'}).`
-                        : 'Auto-verified task or no Telegram image attached.'}
-                    </div>
-                  </div>
-
-                  {sub.telegram_message_link ? (
-                    <a
-                      href={sub.telegram_message_link}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="w-full py-2.5 px-3.5 rounded-xl bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-600 hover:to-blue-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm"
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      View Proof on Telegram
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
-                  ) : (
-                    <div className="w-full py-2 px-3 rounded-xl bg-slate-200/70 dark:bg-slate-700/50 text-slate-500 dark:text-slate-400 font-mono text-[11px] text-center">
-                      No Telegram Proof Link
                     </div>
                   )}
                 </div>
               </div>
-            ))}
+            )}
           </div>
         )}
 
@@ -3004,16 +3198,22 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                             <div>Joined: {formatShortDate(u.created_at)}</div>
                             <div>Active: {formatShortDate(u.last_active_at)}</div>
                           </td>
-                          <td className="p-3.5 text-right space-x-2">
-                            {canWalletAdjust ? (
+                          <td className="p-3.5 text-right space-x-1.5 whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenUserDetail(u.id)}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-bold cursor-pointer"
+                            >
+                              View User
+                            </button>
+                            {canWalletAdjust && (
                               <button
+                                type="button"
                                 onClick={() => setAdjustUserId(u.id)}
                                 className="px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-semibold cursor-pointer"
                               >
                                 Adjust Ledger
                               </button>
-                            ) : (
-                              <span className="text-[11px] text-slate-400">Read-Only</span>
                             )}
                           </td>
                         </tr>
@@ -3082,6 +3282,314 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* USER PROFILE, EARNING SOURCES BREAKDOWN & D1 TRANSACTION HISTORY MODAL */}
+            {(loadingUserDetail || selectedUserDetail) && (
+              <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-4xl w-full p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto">
+                  {loadingUserDetail ? (
+                    <div className="p-12 text-center text-xs font-mono text-slate-500">
+                      Loading user profile, earning sources breakdown &amp; D1 ledger history...
+                    </div>
+                  ) : (
+                    selectedUserDetail?.user && (
+                      <>
+                        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
+                          <div>
+                            <div className="font-display font-bold text-lg text-slate-900 dark:text-white flex items-center gap-2">
+                              {selectedUserDetail.user.first_name}{' '}
+                              {selectedUserDetail.user.last_name || ''}
+                              <span className="text-xs font-mono px-2.5 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300">
+                                @{selectedUserDetail.user.username || 'no_username'}
+                              </span>
+                            </div>
+                            <div className="mt-1 text-xs font-mono text-slate-500 flex flex-wrap gap-x-4 gap-y-1">
+                              <span>
+                                Telegram ID: <strong>{selectedUserDetail.user.telegram_id}</strong>
+                              </span>
+                              <span>
+                                Internal ID: <strong>{selectedUserDetail.user.id}</strong>
+                              </span>
+                              <span>
+                                Referral Code: <strong>{selectedUserDetail.user.referral_code}</strong>
+                              </span>
+                              <span>
+                                Status: <strong>{selectedUserDetail.user.account_status} ({selectedUserDetail.user.risk_tier})</strong>
+                              </span>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedUserDetail(null)}
+                            className="px-3.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 font-bold text-xs cursor-pointer"
+                          >
+                            Close ✕
+                          </button>
+                        </div>
+
+                        {/* Top Wallet Summary Cards */}
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                          <div className="p-3.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800">
+                            <div className="text-slate-500">Available Balance</div>
+                            <div className="mt-1 font-mono font-extrabold text-base text-emerald-600">
+                              {formatPaise(selectedUserDetail.user.available_paise || 0)}
+                            </div>
+                          </div>
+                          <div className="p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800">
+                            <div className="text-slate-500">Pending Escrow</div>
+                            <div className="mt-1 font-mono font-extrabold text-base text-amber-600">
+                              {formatPaise(selectedUserDetail.user.pending_paise || 0)}
+                            </div>
+                          </div>
+                          <div className="p-3.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800">
+                            <div className="text-slate-500">Lifetime Earned</div>
+                            <div className="mt-1 font-mono font-extrabold text-base text-indigo-600 dark:text-indigo-400">
+                              {formatPaise(selectedUserDetail.user.lifetime_earned_paise || 0)}
+                            </div>
+                          </div>
+                          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+                            <div className="text-slate-500">Total Withdrawn</div>
+                            <div className="mt-1 font-mono font-extrabold text-base text-slate-800 dark:text-slate-200">
+                              {formatPaise(selectedUserDetail.user.total_withdrawn_paise || 0)}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Sub-navigation Tabs */}
+                        <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 dark:border-slate-800 pb-2 text-xs">
+                          {[
+                            { id: 'EARNINGS', label: 'Earning Sources Breakdown' },
+                            {
+                              id: 'TRANSACTIONS',
+                              label: `Ledger History (${(selectedUserDetail.transactions || []).length})`,
+                            },
+                            {
+                              id: 'SUBMISSIONS',
+                              label: `Task Proofs (${(selectedUserDetail.submissions || []).length})`,
+                            },
+                            {
+                              id: 'REFERRALS',
+                              label: `Referrals (${(selectedUserDetail.referrals || []).length})`,
+                            },
+                            {
+                              id: 'WITHDRAWALS',
+                              label: `Withdrawals (${(selectedUserDetail.withdrawals || []).length})`,
+                            },
+                          ].map((tab) => (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              onClick={() => setUserDetailTab(tab.id as any)}
+                              className={`px-3 py-1.5 rounded-xl font-bold cursor-pointer ${
+                                userDetailTab === tab.id
+                                  ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {tab.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {/* TAB 1: EARNING SOURCES BREAKDOWN */}
+                        {userDetailTab === 'EARNINGS' && (
+                          <div className="space-y-4">
+                            <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                              Where This User Earned Their Balance (Exact Double-Entry &amp; Claim Breakdown):
+                            </div>
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                              {[
+                                {
+                                  label: 'Task Completions',
+                                  paise: selectedUserDetail.earningSources?.tasksPaise || 0,
+                                },
+                                {
+                                  label: 'Referral Bonuses',
+                                  paise: selectedUserDetail.earningSources?.referralsPaise || 0,
+                                },
+                                {
+                                  label: 'Daily Check-Ins',
+                                  paise: selectedUserDetail.earningSources?.dailyCheckinPaise || 0,
+                                },
+                                {
+                                  label: 'Free Spin Wheel',
+                                  paise: selectedUserDetail.earningSources?.spinWheelPaise || 0,
+                                },
+                                {
+                                  label: 'Free Scratch Cards',
+                                  paise: selectedUserDetail.earningSources?.scratchCardPaise || 0,
+                                },
+                                {
+                                  label: 'Promo Gift Codes',
+                                  paise: selectedUserDetail.earningSources?.giftCodesPaise || 0,
+                                },
+                                {
+                                  label: 'Achievement Badges',
+                                  paise: selectedUserDetail.earningSources?.achievementsPaise || 0,
+                                },
+                                {
+                                  label: 'Admin Adjustments',
+                                  paise: selectedUserDetail.earningSources?.adminAdjustmentsPaise || 0,
+                                },
+                              ].map((item) => (
+                                <div
+                                  key={item.label}
+                                  className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700"
+                                >
+                                  <div className="text-slate-500">{item.label}</div>
+                                  <div className="mt-1 font-mono font-bold text-sm text-emerald-600 dark:text-emerald-400">
+                                    {formatPaise(item.paise)}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* TAB 2: LEDGER TRANSACTIONS */}
+                        {userDetailTab === 'TRANSACTIONS' && (
+                          <div className="overflow-x-auto max-h-80">
+                            <table className="w-full text-xs font-mono text-left">
+                              <thead>
+                                <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                                  <th className="py-2 pr-3">Time</th>
+                                  <th className="py-2 pr-3">Reference</th>
+                                  <th className="py-2 pr-3">Description</th>
+                                  <th className="py-2 text-right">Amount</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                {(selectedUserDetail.transactions || []).length === 0 ? (
+                                  <tr>
+                                    <td colSpan={4} className="py-6 text-center text-slate-500">
+                                      No ledger transactions recorded for this user.
+                                    </td>
+                                  </tr>
+                                ) : (
+                                  (selectedUserDetail.transactions || []).map((tx: any) => (
+                                    <tr key={tx.id}>
+                                      <td className="py-2 pr-3 whitespace-nowrap">
+                                        {formatShortDate(tx.created_at)}
+                                      </td>
+                                      <td className="py-2 pr-3 font-bold text-indigo-600 dark:text-indigo-400">
+                                        {tx.reference_type}
+                                      </td>
+                                      <td className="py-2 pr-3 text-slate-600 dark:text-slate-300">
+                                        {tx.description}
+                                      </td>
+                                      <td className="py-2 text-right font-bold text-emerald-600">
+                                        {formatPaise(tx.total_amount_paise)}
+                                      </td>
+                                    </tr>
+                                  ))
+                                )}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        {/* TAB 3: TASK SUBMISSIONS */}
+                        {userDetailTab === 'SUBMISSIONS' && (
+                          <div className="space-y-2 max-h-80 overflow-y-auto text-xs">
+                            {(selectedUserDetail.submissions || []).length === 0 ? (
+                              <div className="py-6 text-center text-slate-500">
+                                No task proofs submitted by this user.
+                              </div>
+                            ) : (
+                              (selectedUserDetail.submissions || []).map((s: any) => (
+                                <div
+                                  key={s.id}
+                                  className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2"
+                                >
+                                  <div>
+                                    <div className="font-bold">
+                                      {s.task_title || s.task_id} —{' '}
+                                      <span className="font-mono text-emerald-600">
+                                        {formatPaise(s.reward_paise_locked)}
+                                      </span>
+                                    </div>
+                                    <div className="font-mono text-[11px] text-slate-500">
+                                      ID: {s.id} · Submitted: {formatShortDate(s.submitted_at)}
+                                    </div>
+                                  </div>
+                                  <span className="px-2.5 py-1 rounded-lg font-mono font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                                    {s.status}
+                                  </span>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+
+                        {/* TAB 4: REFERRALS */}
+                        {userDetailTab === 'REFERRALS' && (
+                          <div className="space-y-2 max-h-80 overflow-y-auto text-xs">
+                            {(selectedUserDetail.referrals || []).length === 0 ? (
+                              <div className="py-6 text-center text-slate-500">
+                                This user has not invited any referrals yet.
+                              </div>
+                            ) : (
+                              (selectedUserDetail.referrals || []).map((r: any) => (
+                                <div
+                                  key={r.id}
+                                  className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2"
+                                >
+                                  <div>
+                                    <div className="font-bold">
+                                      Invited: {r.referred_first_name || 'User'} (@
+                                      {r.referred_username || 'no_username'}) · TG ID:{' '}
+                                      {r.referred_telegram_id || '—'}
+                                    </div>
+                                    <div className="font-mono text-[11px] text-slate-500">
+                                      Joined: {formatShortDate(r.created_at)}
+                                    </div>
+                                  </div>
+                                  <span className="px-2.5 py-1 rounded-lg font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                                    {r.funnel_status} ({formatPaise(r.referrer_reward_paise || 0)})
+                                  </span>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+
+                        {/* TAB 5: WITHDRAWALS */}
+                        {userDetailTab === 'WITHDRAWALS' && (
+                          <div className="space-y-2 max-h-80 overflow-y-auto text-xs">
+                            {(selectedUserDetail.withdrawals || []).length === 0 ? (
+                              <div className="py-6 text-center text-slate-500">
+                                No withdrawal requests found for this user.
+                              </div>
+                            ) : (
+                              (selectedUserDetail.withdrawals || []).map((w: any) => (
+                                <div
+                                  key={w.id}
+                                  className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2"
+                                >
+                                  <div>
+                                    <div className="font-bold">
+                                      {formatPaise(w.net_payout_paise || w.gross_amount_paise)} via{' '}
+                                      {w.payout_method} ({w.upi_vpa || w.bank_ifsc})
+                                    </div>
+                                    <div className="font-mono text-[11px] text-slate-500">
+                                      Requested: {formatShortDate(w.requested_at)}
+                                      {w.utr_reference_number && ` · UTR: ${w.utr_reference_number}`}
+                                    </div>
+                                  </div>
+                                  <span className="px-2.5 py-1 rounded-lg font-mono font-bold">
+                                    {w.status}
+                                  </span>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
 

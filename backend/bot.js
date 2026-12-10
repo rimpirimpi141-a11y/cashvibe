@@ -797,6 +797,8 @@ export function createCashVibeGrammyBot(token, db, appUrl = MINI_APP_DIRECT_LINK
   const bot = new Bot(token);
 
   bot.on('message:text', async (ctx) => {
+    // Strictly ignore all non-private group/supergroup/channel messages (0 DB reads, 0 spam replies)
+    if (ctx.chat?.type !== 'private') return;
     if (isDuplicateGrammyInteraction(`upd:${ctx.update.update_id}`)) return;
     const text = ctx.message.text || '';
     const startPayload = text.startsWith('/start ') ? text.slice(7).trim() : '';
@@ -813,23 +815,10 @@ export function createCashVibeGrammyBot(token, db, appUrl = MINI_APP_DIRECT_LINK
       ? ADMIN_BOT_REPLY_KEYBOARD
       : getPersistentBotReplyKeyboard(Boolean(response.isAdmin));
 
-    if (text.startsWith('/start') || response.attachPersistentKeyboard) {
-      await ctx.reply(response.text, {
-        parse_mode: 'Markdown',
-        reply_markup: replyKb
-      });
-      if (inlineMarkup) {
-        await ctx.reply('👇 *Quick Actions & Mini App Launcher*:', {
-          parse_mode: 'Markdown',
-          reply_markup: inlineMarkup
-        });
-      }
-    } else {
-      await ctx.reply(response.text, {
-        parse_mode: 'Markdown',
-        reply_markup: inlineMarkup || replyKb
-      });
-    }
+    await ctx.reply(response.text, {
+      parse_mode: 'Markdown',
+      reply_markup: inlineMarkup || replyKb
+    });
   });
 
   bot.on('callback_query:data', async (ctx) => {

@@ -399,17 +399,33 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const allowedMimes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
-    if (!allowedMimes.includes(file.type.toLowerCase())) {
-      showToast('Unsupported format. Please select a JPEG, PNG, or WebP image file.', 'error');
+    const reqMode = String(selectedTask?.proof_requirement || 'PHOTO').toUpperCase();
+    const mime = file.type.toLowerCase();
+    const isVideoFile = mime.startsWith('video/');
+    const isImageFile = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(mime);
+
+    if (reqMode === 'VIDEO' && !isVideoFile) {
+      showToast('This task requires a video proof (MP4, WebM, or MOV).', 'error');
+      e.target.value = '';
+      return;
+    }
+    if (reqMode === 'PHOTO' && !isImageFile) {
+      showToast('This task requires a screenshot image (JPEG, PNG, or WebP).', 'error');
+      e.target.value = '';
+      return;
+    }
+    if (!isImageFile && !isVideoFile) {
+      showToast('Unsupported format. Please select an image (JPEG/PNG/WebP) or video (MP4/WebM/MOV).', 'error');
       e.target.value = '';
       return;
     }
 
-    const maxBytes = 5 * 1024 * 1024; // 5 MB
+    const maxBytes = isVideoFile ? 15 * 1024 * 1024 : 5 * 1024 * 1024;
     if (file.size > maxBytes) {
       showToast(
-        `Image is too large (${(file.size / (1024 * 1024)).toFixed(2)} MB). Maximum allowed size is 5.00 MB.`,
+        `${isVideoFile ? 'Video' : 'Image'} is too large (${(file.size / (1024 * 1024)).toFixed(2)} MB). Maximum allowed size is ${
+          isVideoFile ? '15.00' : '5.00'
+        } MB.`,
         'error'
       );
       e.target.value = '';
@@ -421,12 +437,12 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
       if (typeof reader.result === 'string') {
         setProofImageDataUrl(reader.result);
         setProofImageName(file.name);
-        setProofImageMime(file.type);
+        setProofImageMime(file.type || (isVideoFile ? 'video/mp4' : 'image/jpeg'));
         setProofImageSize(file.size);
       }
     };
     reader.onerror = () => {
-      showToast('Could not read the selected image file from your device.', 'error');
+      showToast('Could not read the selected proof file from your device.', 'error');
     };
     reader.readAsDataURL(file);
   };
@@ -489,10 +505,19 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
   };
 
   const handleSubmitManualProof = async (task: any) => {
+    const reqMode = String(task?.proof_requirement || 'PHOTO').toUpperCase();
     if (!proofImageDataUrl) {
-      showToast('Please select a screenshot image from your device to submit proof.', 'error');
+      showToast(
+        reqMode === 'VIDEO'
+          ? 'Please select a proof video from your device to submit.'
+          : 'Please select a screenshot image from your device to submit proof.',
+        'error'
+      );
       return;
     }
+
+    const isVideoProof =
+      String(proofImageMime || '').toLowerCase().startsWith('video/') || reqMode === 'VIDEO';
 
     setSubmittingTask(true);
     try {
@@ -501,9 +526,16 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
         headers: apiHeaders,
         body: JSON.stringify({
           userNotes: proofNotes || `Completed all steps for ${task.title}.`,
-          imageDataUrl: proofImageDataUrl,
-          imageMimeType: proofImageMime || 'image/jpeg',
-          imageFileName: proofImageName || 'proof.jpg',
+          proofType: isVideoProof ? 'VIDEO' : 'PHOTO',
+          mediaDataUrl: proofImageDataUrl,
+          mediaMimeType: proofImageMime || (isVideoProof ? 'video/mp4' : 'image/jpeg'),
+          mediaFileName: proofImageName || (isVideoProof ? 'proof.mp4' : 'proof.jpg'),
+          imageDataUrl: isVideoProof ? undefined : proofImageDataUrl,
+          videoDataUrl: isVideoProof ? proofImageDataUrl : undefined,
+          imageMimeType: isVideoProof ? undefined : proofImageMime || 'image/jpeg',
+          videoMimeType: isVideoProof ? proofImageMime || 'video/mp4' : undefined,
+          imageFileName: isVideoProof ? undefined : proofImageName || 'proof.jpg',
+          videoFileName: isVideoProof ? proofImageName || 'proof.mp4' : undefined,
         }),
       });
       const data = await res.json();
@@ -2264,78 +2296,126 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
               </div>
             ) : (
               <div className="space-y-3 pt-3 border-t border-slate-200 dark:border-slate-800">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                    Required Proof:{' '}
-                    <span className="text-indigo-600 dark:text-indigo-400">
-                      Upload Screenshot Image from Your Device
-                    </span>
-                  </span>
-                  <span className="text-[10px] font-mono text-slate-500">
-                    JPEG / PNG / WebP · Max 5 MB
-                  </span>
-                </div>
+                {(() => {
+                  const reqMode = String(selectedTask.proof_requirement || 'PHOTO').toUpperCase();
+                  const isVideoTask = reqMode === 'VIDEO';
+                  const isBothTask = reqMode === 'BOTH';
+                  const acceptAttr = isVideoTask
+                    ? 'video/mp4,video/webm,video/quicktime'
+                    : isBothTask
+                    ? 'image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime'
+                    : 'image/jpeg,image/png,image/webp';
+                  const isSelectedVideo = String(proofImageMime || '').toLowerCase().startsWith('video/');
 
-                {selectedTask.proof_instructions && (
-                  <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200">
-                    <strong>Proof Instructions:</strong> {selectedTask.proof_instructions}
-                  </div>
-                )}
-
-                <div className="space-y-2">
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-                    Select Proof Screenshot Image from Device *
-                  </label>
-                  <label className="flex flex-col items-center justify-center gap-1.5 p-4 rounded-2xl border-2 border-dashed border-emerald-400/70 dark:border-emerald-700 bg-emerald-50/40 dark:bg-emerald-950/20 hover:bg-emerald-50/80 dark:hover:bg-emerald-950/40 transition-colors cursor-pointer text-center">
-                    <input
-                      type="file"
-                      accept="image/jpeg,image/png,image/webp"
-                      onChange={handleProofFileSelect}
-                      className="hidden"
-                    />
-                    <ImageIcon className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
-                    <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                      {proofImageName
-                        ? `Selected: ${proofImageName} (${(proofImageSize / 1024).toFixed(1)} KB)`
-                        : 'Tap to Choose Screenshot from Phone / Gallery'}
-                    </div>
-                    <div className="text-[11px] text-slate-500">
-                      No image links required — select your screenshot directly from your device.
-                    </div>
-                  </label>
-
-                  {proofImageDataUrl && (
-                    <div className="p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <img
-                          src={proofImageDataUrl}
-                          alt="Selected Proof Preview"
-                          className="w-12 h-12 rounded-xl object-cover border border-slate-300 dark:border-slate-600 shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate">
-                            {proofImageName}
-                          </div>
-                          <div className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
-                            {(proofImageSize / 1024).toFixed(1)} KB · Ready to Upload
-                          </div>
-                        </div>
+                  return (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                          Required Proof:{' '}
+                          <span className="text-indigo-600 dark:text-indigo-400">
+                            {isVideoTask
+                              ? 'Upload Video Proof from Your Device'
+                              : isBothTask
+                              ? 'Upload Screenshot Image or Video Proof'
+                              : 'Upload Screenshot Image from Your Device'}
+                          </span>
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-500">
+                          {isVideoTask
+                            ? 'MP4 / WebM / MOV · Max 15 MB'
+                            : isBothTask
+                            ? 'Image (5 MB) or Video (15 MB)'
+                            : 'JPEG / PNG / WebP · Max 5 MB'}
+                        </span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setProofImageDataUrl(null);
-                          setProofImageName('');
-                          setProofImageMime('');
-                          setProofImageSize(0);
-                        }}
-                        className="px-2.5 py-1 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[11px] font-bold cursor-pointer shrink-0"
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  )}
-                </div>
+
+                      {selectedTask.proof_instructions && (
+                        <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200">
+                          <strong>Proof Instructions:</strong> {selectedTask.proof_instructions}
+                        </div>
+                      )}
+
+                      <div className="space-y-2">
+                        <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                          {isVideoTask
+                            ? 'Select Proof Video from Device *'
+                            : isBothTask
+                            ? 'Select Screenshot Image or Video Proof from Device *'
+                            : 'Select Proof Screenshot Image from Device *'}
+                        </label>
+                        <label className="flex flex-col items-center justify-center gap-1.5 p-4 rounded-2xl border-2 border-dashed border-emerald-400/70 dark:border-emerald-700 bg-emerald-50/40 dark:bg-emerald-950/20 hover:bg-emerald-50/80 dark:hover:bg-emerald-950/40 transition-colors cursor-pointer text-center">
+                          <input
+                            type="file"
+                            accept={acceptAttr}
+                            onChange={handleProofFileSelect}
+                            className="hidden"
+                          />
+                          {isVideoTask ? (
+                            <Video className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <ImageIcon className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
+                          )}
+                          <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                            {proofImageName
+                              ? `Selected: ${proofImageName} (${(proofImageSize / 1024).toFixed(1)} KB)`
+                              : isVideoTask
+                              ? 'Tap to Choose Proof Video from Phone / Gallery'
+                              : 'Tap to Choose Screenshot from Phone / Gallery'}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {isVideoTask
+                              ? 'Upload your screen recording or proof video directly from your device.'
+                              : 'No image links required — select your screenshot directly from your device.'}
+                          </div>
+                        </label>
+
+                        {proofImageDataUrl && (
+                          <div className="p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2">
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                {!isSelectedVideo && (
+                                  <img
+                                    src={proofImageDataUrl}
+                                    alt="Selected Proof Preview"
+                                    className="w-12 h-12 rounded-xl object-cover border border-slate-300 dark:border-slate-600 shrink-0"
+                                  />
+                                )}
+                                <div className="min-w-0">
+                                  <div className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate">
+                                    {proofImageName}
+                                  </div>
+                                  <div className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
+                                    {(proofImageSize / 1024).toFixed(1)} KB · {isSelectedVideo ? 'Video Proof Ready' : 'Screenshot Ready'}
+                                  </div>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setProofImageDataUrl(null);
+                                  setProofImageName('');
+                                  setProofImageMime('');
+                                  setProofImageSize(0);
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[11px] font-bold cursor-pointer shrink-0"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                            {isSelectedVideo && (
+                              <video
+                                src={proofImageDataUrl}
+                                controls
+                                preload="metadata"
+                                className="w-full max-h-48 rounded-xl bg-black border border-slate-700"
+                              />
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  );
+                })()}
 
                 <textarea
                   value={proofNotes}
