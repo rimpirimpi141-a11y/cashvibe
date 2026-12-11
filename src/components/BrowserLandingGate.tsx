@@ -28,8 +28,25 @@ export const BrowserLandingGate: React.FC<BrowserLandingGateProps> = ({
 }) => {
   const botUsername = platform?.botUsername || 'CashVibeofficialbot';
   const officialBotUrl = platform?.officialBotUrl || `https://t.me/${botUsername}`;
-  const supportGroupUrl = platform?.supportGroupUrl || 'https://t.me/Cashvibehelp';
-  const updateChannelUrl = platform?.updateChannelUrl || 'https://t.me/cashvibeUpdates';
+  const activeChannels: Array<{ id?: string; label?: string; chatId?: string; inviteUrl?: string }> = Array.isArray(
+    platform?.activeForceJoinChannels
+  )
+    ? platform.activeForceJoinChannels
+    : [];
+  const supportGroupUrl =
+    platform?.supportGroupUrl ||
+    activeChannels[0]?.inviteUrl ||
+    'https://t.me/Cashvibehelp';
+  const rawUpdateChannelUrl =
+    platform?.updatesChannelUrl || platform?.updateChannelUrl || '';
+  const updateChannelUrl =
+    rawUpdateChannelUrl && !/cashvibeupdates/i.test(rawUpdateChannelUrl)
+      ? rawUpdateChannelUrl
+      : '';
+  const activeCommunityNames =
+    activeChannels.length > 0
+      ? activeChannels.map((c) => c.chatId || c.label).filter(Boolean).join(' & ')
+      : platform?.mandatoryDiscussionGroup || '@Cashvibehelp';
   const publicStats = platform?.publicStats || {
     total_users: 0,
     total_tasks_completed: 0,
@@ -53,9 +70,11 @@ export const BrowserLandingGate: React.FC<BrowserLandingGateProps> = ({
             <a href="#telegram-only" className="hover:text-emerald-600 transition-colors whitespace-nowrap shrink-0">
               Telegram Mini App
             </a>
-            <a href={updateChannelUrl} target="_blank" rel="noreferrer" className="hover:text-emerald-600 transition-colors whitespace-nowrap shrink-0">
-              Update Channel
-            </a>
+            {updateChannelUrl && (
+              <a href={updateChannelUrl} target="_blank" rel="noreferrer" className="hover:text-emerald-600 transition-colors whitespace-nowrap shrink-0">
+                Updates Channel
+              </a>
+            )}
             <a href={supportGroupUrl} target="_blank" rel="noreferrer" className="hover:text-emerald-600 transition-colors whitespace-nowrap shrink-0">
               Support Group
             </a>
@@ -108,14 +127,16 @@ export const BrowserLandingGate: React.FC<BrowserLandingGateProps> = ({
                 <ArrowUpRight className="w-4 h-4" />
               </a>
 
-              <a
-                href={updateChannelUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="px-4 py-3.5 rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 font-semibold text-sm hover:border-blue-400 transition-colors flex items-center gap-2 whitespace-nowrap shrink-0"
-              >
-                📢 Official Updates (@cashvibeUpdates)
-              </a>
+              {updateChannelUrl && (
+                <a
+                  href={updateChannelUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-4 py-3.5 rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 font-semibold text-sm hover:border-blue-400 transition-colors flex items-center gap-2 whitespace-nowrap shrink-0"
+                >
+                  📢 Official Updates
+                </a>
+              )}
 
               <a
                 href={supportGroupUrl}
@@ -123,7 +144,7 @@ export const BrowserLandingGate: React.FC<BrowserLandingGateProps> = ({
                 rel="noreferrer"
                 className="px-4 py-3.5 rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 font-semibold text-sm hover:border-emerald-400 transition-colors flex items-center gap-2 whitespace-nowrap shrink-0"
               >
-                💬 Support Group (@Cashvibehelp)
+                💬 Support Group ({platform?.mandatoryDiscussionGroup || '@Cashvibehelp'})
               </a>
 
               {platform?.devPreviewAllowed && (
@@ -183,7 +204,7 @@ export const BrowserLandingGate: React.FC<BrowserLandingGateProps> = ({
                     Official Telegram Bot Gateway
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Join @{platform?.mandatoryUpdatesChannel?.replace('@', '') || 'cashvibeUpdates'} & @{platform?.mandatoryDiscussionGroup?.replace('@', '') || 'Cashvibehelp'} via the bot to unlock your wallet.
+                    Join {activeCommunityNames} via the bot to unlock your wallet.
                   </p>
                 </div>
                 <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-emerald-500 via-teal-500 to-blue-600 p-0.5 shrink-0 flex items-center justify-center shadow-md">
@@ -256,7 +277,7 @@ export const BrowserLandingGate: React.FC<BrowserLandingGateProps> = ({
                 01. Verify via @CashVibeofficialbot
               </h3>
               <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Start the Telegram bot, join our official Updates Channel (@cashvibeUpdates) and Discussion Group (@Cashvibehelp), and complete 1-tap device verification inside the Mini App.
+                Start the Telegram bot, join our official community ({activeCommunityNames}), and complete 1-tap device verification inside the Mini App.
               </p>
             </div>
 

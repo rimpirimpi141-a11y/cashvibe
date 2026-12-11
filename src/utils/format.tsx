@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Sparkles } from 'lucide-react';
+import { resolveApiUrl } from './api';
 
 export const CASHVIBE_IMAGES = {
   BROWSER_GATE_HERO: '/src/assets/images/cashvibe_browser_gate_hero_1796442004499.jpg',
@@ -127,7 +128,9 @@ export function SafeIllustratedImage({
 }) {
   const [failed, setFailed] = useState(false);
 
-  if (failed || !src) {
+  const resolvedSrc = src && src.startsWith('/api/') ? resolveApiUrl(src) : src;
+
+  if (failed || !resolvedSrc) {
     return (
       <div
         className={`flex flex-col items-center justify-center bg-gradient-to-br from-emerald-500 via-indigo-600 to-purple-700 text-white p-6 text-center ${className}`}
@@ -140,7 +143,7 @@ export function SafeIllustratedImage({
 
   return (
     <img
-      src={src}
+      src={resolvedSrc}
       alt={alt}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}

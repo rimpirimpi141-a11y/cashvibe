@@ -32,6 +32,8 @@ import {
   Search,
   ExternalLink,
   Send,
+  Upload,
+  Image as ImageIcon,
 } from 'lucide-react';
 import {
   CASHVIBE_IMAGES,
@@ -39,7 +41,7 @@ import {
   formatShortDate,
   SafeIllustratedImage,
 } from '../utils/format';
-import { apiFetch } from '../utils/api';
+import { apiFetch, resolveApiUrl } from '../utils/api';
 
 interface AdminControlPanelProps {
   onExitAdmin: () => void;
@@ -70,6 +72,14 @@ interface CustomStepDraft {
   linkLabel: string;
   linkUrl: string;
   imageUrl: string;
+}
+
+interface ForceJoinChannelDraft {
+  id: string;
+  label: string;
+  chatId: string;
+  inviteUrl: string;
+  enabled: boolean;
 }
 
 export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
@@ -122,6 +132,9 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     'Upload a clear screenshot showing you completed all steps.'
   );
   const [taskTutorialVideoUrl, setTaskTutorialVideoUrl] = useState('');
+  const [taskTargetChannel, setTaskTargetChannel] = useState('');
+  const [taskTargetUrl, setTaskTargetUrl] = useState('');
+  const [uploadingStepIdx, setUploadingStepIdx] = useState<number | null>(null);
   const [taskRewardRupees, setTaskRewardRupees] = useState('15');
   const [taskTotalBudgetRupees, setTaskTotalBudgetRupees] = useState('3750');
   const [taskMaxUsers, setTaskMaxUsers] = useState('250');
@@ -141,7 +154,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       stepNumber: 1,
       text: 'Open the official destination link using the button below.',
       linkLabel: 'Open Offer Destination',
-      linkUrl: 'https://t.me/cashvibeUpdates',
+      linkUrl: '',
       imageUrl: '',
     },
     {
@@ -196,9 +209,19 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     }>
   >([]);
   const [supportGroupUrlInput, setSupportGroupUrlInput] = useState('https://t.me/Cashvibehelp');
-  const [updatesChannelUrlInput, setUpdatesChannelUrlInput] = useState('https://t.me/cashvibeUpdates');
+  const [updatesChannelUrlInput, setUpdatesChannelUrlInput] = useState('');
   const [botUrlInput, setBotUrlInput] = useState('https://t.me/CashVibeofficialbot');
   const [botUsernameInput, setBotUsernameInput] = useState('CashVibeofficialbot');
+  const [forceJoinChannelsDraft, setForceJoinChannelsDraft] = useState<ForceJoinChannelDraft[]>([
+    {
+      id: 'fj_support',
+      label: 'CashVibe Support Group',
+      chatId: '@Cashvibehelp',
+      inviteUrl: 'https://t.me/Cashvibehelp',
+      enabled: true,
+    },
+  ]);
+  const [testingForceJoinIdx, setTestingForceJoinIdx] = useState<number | null>(null);
   const [confirmSaveRewards, setConfirmSaveRewards] = useState(false);
 
   // ============================================================================
@@ -298,9 +321,34 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     setDailyScratchLimit(String(cfg.dailyScratchLimit ?? 2));
     setWeeklyScratchLimit(String(cfg.weeklyScratchLimit ?? 14));
     setSupportGroupUrlInput(cfg.supportGroupUrl || cfg.discussionGroupUrl || 'https://t.me/Cashvibehelp');
-    setUpdatesChannelUrlInput(cfg.updatesChannelUrl || 'https://t.me/cashvibeUpdates');
+    const cleanUpdatesUrl =
+      cfg.updatesChannelUrl && !/cashvibeupdates/i.test(String(cfg.updatesChannelUrl))
+        ? String(cfg.updatesChannelUrl)
+        : '';
+    setUpdatesChannelUrlInput(cleanUpdatesUrl);
     setBotUrlInput(cfg.botUrl || 'https://t.me/CashVibeofficialbot');
     setBotUsernameInput(cfg.botUsername || 'CashVibeofficialbot');
+    if (Array.isArray(cfg.forceJoinChannels) && cfg.forceJoinChannels.length > 0) {
+      setForceJoinChannelsDraft(
+        cfg.forceJoinChannels.map((c: any, idx: number) => ({
+          id: String(c.id || `fj_${idx + 1}`),
+          label: String(c.label || c.chatId || `Channel ${idx + 1}`),
+          chatId: String(c.chatId || ''),
+          inviteUrl: String(c.inviteUrl || ''),
+          enabled: c.enabled !== false,
+        }))
+      );
+    } else {
+      setForceJoinChannelsDraft([
+        {
+          id: 'fj_support',
+          label: 'CashVibe Support Group',
+          chatId: String(cfg.mandatoryDiscussionGroup || '@Cashvibehelp'),
+          inviteUrl: String(cfg.supportGroupUrl || 'https://t.me/Cashvibehelp'),
+          enabled: true,
+        },
+      ]);
+    }
 
     if (Array.isArray(data?.spinSlices)) {
       setSpinSlicesDraft(
@@ -556,6 +604,116 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     );
   };
 
+  const compressImageFileToDataUrl = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Could not read selected image file.'));
+      reader.onload = () => {
+        const rawDataUrl = String(reader.result || '');
+        const img = new window.Image();
+        img.onerror = () => reject(new Error('Selected file is not a valid image.'));
+        img.onload = () => {
+          const maxDim = 1280;
+          let targetW = img.width || maxDim;
+          let targetH = img.height || maxDim;
+          if (targetW > maxDim || targetH > maxDim) {
+            const scale = Math.min(maxDim / targetW, maxDim / targetH);
+            targetW = Math.max(1, Math.round(targetW * scale));
+            targetH = Math.max(1, Math.round(targetH * scale));
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(rawDataUrl);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+          const qualitySteps = [0.85, 0.72, 0.58];
+          for (const q of qualitySteps) {
+            const compressed = canvas.toDataURL('image/jpeg', q);
+            if (compressed.length < 950 * 1024 * 1.33) {
+              resolve(compressed);
+              return;
+            }
+          }
+          resolve(canvas.toDataURL('image/jpeg', 0.45));
+        };
+        img.src = rawDataUrl;
+      };
+      reader.readAsDataURL(file);
+    });
+
+  const handleStepImageGalleryUpload = async (idx: number, file: File | null | undefined) => {
+    if (!file) return;
+    if (!/^image\/(jpeg|jpg|png|webp)$/i.test(file.type)) {
+      showToast('Please select a JPEG, PNG, or WebP screenshot from your gallery.', 'error');
+      return;
+    }
+    setUploadingStepIdx(idx);
+    try {
+      const compressedDataUrl = await compressImageFileToDataUrl(file);
+      const res = await apiFetch('/api/v1/admin/media/step-image', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ dataUrl: compressedDataUrl, fileName: file.name }),
+      });
+      const data = await res.json();
+      if (data.ok && data.imageUrl) {
+        handleUpdateStepField(idx, 'imageUrl', data.imageUrl);
+        showToast(
+          `Step ${idx + 1} demo screenshot uploaded (${Math.max(1, Math.round((data.sizeBytes || 0) / 1024))} KB).`,
+          'success'
+        );
+      } else {
+        showToast(data.error?.message || 'Failed to upload step screenshot.', 'error');
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Image upload failed.', 'error');
+    } finally {
+      setUploadingStepIdx(null);
+    }
+  };
+
+  const handleTestForceJoinChannel = async (idx: number) => {
+    const ch = forceJoinChannelsDraft[idx];
+    if (!ch || (!ch.chatId.trim() && !ch.inviteUrl.trim())) {
+      showToast('Enter a @username, t.me link, or -100... chat ID first.', 'error');
+      return;
+    }
+    setTestingForceJoinIdx(idx);
+    try {
+      const res = await apiFetch('/api/v1/admin/force-join/test', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ chatId: ch.chatId.trim(), inviteUrl: ch.inviteUrl.trim() }),
+      });
+      const data = await res.json();
+      if (data.ok && data.chat) {
+        setForceJoinChannelsDraft((prev) =>
+          prev.map((item, i) =>
+            i === idx
+              ? {
+                  ...item,
+                  label: item.label.trim() || data.chat.title || item.label,
+                  chatId: data.chat.chatId || item.chatId,
+                  inviteUrl: data.chat.inviteUrl || item.inviteUrl,
+                }
+              : item
+          )
+        );
+        showToast(data.message || 'Bot access verified!', 'success');
+      } else {
+        showToast(data.error?.message || 'Could not reach channel/group.', 'error');
+      }
+    } catch {
+      showToast('Failed to test channel with Telegram API.', 'error');
+    } finally {
+      setTestingForceJoinIdx(null);
+    }
+  };
+
   const resetTaskBuilderForm = () => {
     setEditingTaskId(null);
     setTaskTitle('');
@@ -567,6 +725,8 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     setTaskProofRequirement('PHOTO');
     setTaskProofInstructions('Upload a clear screenshot showing you completed all steps.');
     setTaskTutorialVideoUrl('');
+    setTaskTargetChannel('');
+    setTaskTargetUrl('');
     setTaskRewardRupees('15');
     setTaskTotalBudgetRupees('3750');
     setTaskMaxUsers('250');
@@ -578,7 +738,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
         stepNumber: 1,
         text: 'Open the official destination link using the button below.',
         linkLabel: 'Open Offer Destination',
-        linkUrl: 'https://t.me/cashvibeUpdates',
+        linkUrl: '',
         imageUrl: '',
       },
       {
@@ -602,6 +762,8 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     setTaskProofRequirement(t.proof_requirement || 'PHOTO');
     setTaskProofInstructions(t.proof_instructions || '');
     setTaskTutorialVideoUrl(t.tutorial_video_url || '');
+    setTaskTargetChannel(t.target_channel_username || t.telegram_target_chat_id || '');
+    setTaskTargetUrl(t.target_url || t.telegram_invite_link || '');
     setTaskRewardRupees(String((t.reward_paise || 1500) / 100));
     setTaskTotalBudgetRupees(String((t.total_budget_paise || 150000) / 100));
     setTaskMaxUsers(String(t.max_user_completions || 100));
@@ -611,11 +773,16 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     if (t.starts_at) setTaskStartsAt(new Date(t.starts_at).toISOString().slice(0, 16));
     if (t.expires_at) setTaskExpiresAt(new Date(t.expires_at).toISOString().slice(0, 16));
 
-    if (Array.isArray(t.custom_steps) && t.custom_steps.length >= 1) {
+    const stepsSource = Array.isArray(t.custom_steps)
+      ? t.custom_steps
+      : Array.isArray(t.instructions_steps)
+      ? t.instructions_steps
+      : [];
+    if (stepsSource.length >= 1) {
       setTaskSteps(
-        t.custom_steps.slice(0, 7).map((s: any, idx: number) => ({
+        stepsSource.slice(0, 7).map((s: any, idx: number) => ({
           stepNumber: idx + 1,
-          text: s.text || '',
+          text: s.text || s.instructionText || '',
           linkLabel: s.linkLabel || '',
           linkUrl: s.linkUrl || '',
           imageUrl: s.imageUrl || '',
@@ -641,6 +808,23 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     }
 
     const finalStatus = overrideStatus || taskStatus;
+    const isTgJoin =
+      taskCategory === 'TELEGRAM_JOIN' ||
+      taskVerification === 'AUTO_TELEGRAM_JOIN' ||
+      taskVerification === 'TELEGRAM_CHAT_MEMBER';
+    const inferredTarget =
+      taskTargetChannel.trim() ||
+      taskTargetUrl.trim() ||
+      taskSteps.find((s) => s.linkUrl.trim())?.linkUrl.trim() ||
+      '';
+    if (isTgJoin && finalStatus === 'ACTIVE' && !inferredTarget) {
+      showToast(
+        'Enter the Target Telegram Channel / Group (@username, t.me link, or -100... chat ID) before publishing a Telegram Join task.',
+        'error'
+      );
+      return;
+    }
+
     const rewardPaise = Math.round(Number(taskRewardRupees) * 100);
     const maxUserCompletions = Math.max(1, Number(taskMaxUsers));
     const totalBudgetPaise = Math.max(
@@ -658,6 +842,9 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       proofRequirement: taskProofRequirement === 'NONE' ? 'NONE' : taskProofRequirement,
       proofInstructions: taskProofInstructions,
       tutorialVideoUrl: cleanTutorialUrl || null,
+      targetChannelUsername: taskTargetChannel.trim() || null,
+      telegramTargetChatId: taskTargetChannel.trim() || null,
+      targetUrl: taskTargetUrl.trim() || taskSteps.find((s) => s.linkUrl.trim())?.linkUrl.trim() || null,
       rewardPaise,
       totalBudgetPaise,
       maxUserCompletions,
@@ -785,6 +972,15 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
         updatesChannelUrl: updatesChannelUrlInput.trim(),
         botUrl: botUrlInput.trim(),
         botUsername: botUsernameInput.trim().replace(/^@/, ''),
+        forceJoinChannels: forceJoinChannelsDraft
+          .map((c, idx) => ({
+            id: c.id || `fj_${idx + 1}`,
+            label: c.label.trim() || c.chatId.trim() || `Channel ${idx + 1}`,
+            chatId: c.chatId.trim(),
+            inviteUrl: c.inviteUrl.trim(),
+            enabled: c.enabled !== false,
+          }))
+          .filter((c) => c.chatId.length > 0 || c.inviteUrl.length > 0),
       }),
     });
     const data = await res.json();
@@ -1828,6 +2024,46 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                 </div>
               </div>
 
+              {(taskCategory === 'TELEGRAM_JOIN' ||
+                taskVerification === 'AUTO_TELEGRAM_JOIN' ||
+                taskVerification === 'TELEGRAM_CHAT_MEMBER') && (
+                <div className="p-3.5 rounded-2xl bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/70 space-y-2.5 text-xs">
+                  <div className="font-bold text-sky-900 dark:text-sky-200 flex items-center gap-1.5">
+                    <Send className="w-3.5 h-3.5 text-sky-600" />
+                    Strict Server-Side Telegram Join Target (Verified via Bot API getChatMember)
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Target Channel / Group (@username or -100... Chat ID) *
+                      </label>
+                      <input
+                        type="text"
+                        value={taskTargetChannel}
+                        onChange={(e) => setTaskTargetChannel(e.target.value)}
+                        placeholder="@YourChannel or -1001234567890"
+                        className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-800 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Direct Telegram Join Link (https://t.me/...)
+                      </label>
+                      <input
+                        type="text"
+                        value={taskTargetUrl}
+                        onChange={(e) => setTaskTargetUrl(e.target.value)}
+                        placeholder="https://t.me/YourChannel"
+                        className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-800 font-mono"
+                      />
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-sky-800 dark:text-sky-300">
+                    The CashVibe Bot must be added as an Admin in this target channel/group. Users cannot claim rewards until Telegram confirms active membership.
+                  </p>
+                </div>
+              )}
+
               {taskProofRequirement !== 'NONE' && (
                 <div className="text-xs">
                   <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
@@ -1912,14 +2148,14 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                           value={step.text}
                           onChange={(e) => handleUpdateStepField(idx, 'text', e.target.value)}
                           placeholder={`Step ${idx + 1} instruction text (required)...`}
-                          className="sm:col-span-5 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                          className="sm:col-span-6 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
                         />
                         <input
                           type="text"
                           value={step.linkLabel}
                           onChange={(e) => handleUpdateStepField(idx, 'linkLabel', e.target.value)}
                           placeholder="Optional button label (e.g. Open App)"
-                          className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                          className="sm:col-span-3 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
                         />
                         <input
                           type="text"
@@ -1928,14 +2164,67 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                           placeholder="Optional link URL (https://...)"
                           className="sm:col-span-3 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
                         />
+                      </div>
+
+                      {/* Optional Gallery Demo Screenshot Upload + Preview per Step */}
+                      <div className="pt-1 flex flex-wrap items-center gap-2.5 text-xs">
+                        <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 font-semibold hover:bg-indigo-100 dark:hover:bg-indigo-950/80 transition-colors cursor-pointer">
+                          <Upload className="w-3.5 h-3.5" />
+                          {uploadingStepIdx === idx
+                            ? 'Uploading...'
+                            : step.imageUrl
+                            ? 'Replace Demo Screenshot'
+                            : 'Pick Demo Screenshot (Gallery)'}
+                          <input
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp"
+                            disabled={uploadingStepIdx !== null}
+                            onChange={(e) => {
+                              const picked = e.target.files?.[0];
+                              handleStepImageGalleryUpload(idx, picked);
+                              e.target.value = '';
+                            }}
+                            className="hidden"
+                          />
+                        </label>
+
                         <input
                           type="text"
                           value={step.imageUrl}
                           onChange={(e) => handleUpdateStepField(idx, 'imageUrl', e.target.value)}
-                          placeholder="Optional step image URL"
-                          className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                          placeholder="Or paste demo image URL (optional)"
+                          className="flex-1 min-w-[180px] px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-[11px]"
                         />
+
+                        {step.imageUrl && (
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateStepField(idx, 'imageUrl', '')}
+                            className="px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 font-semibold text-[11px] hover:bg-rose-100 cursor-pointer"
+                          >
+                            Remove Photo
+                          </button>
+                        )}
                       </div>
+
+                      {step.imageUrl && (
+                        <div className="mt-1 p-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex items-center gap-3">
+                          <img
+                            src={step.imageUrl.startsWith('/api/') ? resolveApiUrl(step.imageUrl) : step.imageUrl}
+                            alt={`Step ${idx + 1} demo preview`}
+                            className="h-20 max-w-[160px] object-contain rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                          />
+                          <div className="text-[11px] text-slate-600 dark:text-slate-300 space-y-0.5">
+                            <div className="font-semibold flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                              <ImageIcon className="w-3.5 h-3.5" />
+                              Step {idx + 1} Demo Screenshot Ready
+                            </div>
+                            <div className="text-slate-500">
+                              Users will see this crisp guide screenshot (with tap-to-zoom) directly inside Step {idx + 1}.
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -2457,26 +2746,129 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 text-xs">
+              {/* Dynamic Mandatory Force-Join Channels & Groups Manager */}
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                      Ongoing Force-Join Channels & Groups ({forceJoinChannelsDraft.filter((c) => c.enabled).length} Active)
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Users are continuously verified via Telegram getChatMember on Bot & Mini App actions—not just once at /start. Add the bot as Admin in each required channel/group.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setForceJoinChannelsDraft((prev) => [
+                        ...prev,
+                        {
+                          id: `fj_${Date.now().toString(36)}`,
+                          label: `Channel ${prev.length + 1}`,
+                          chatId: '',
+                          inviteUrl: '',
+                          enabled: true,
+                        },
+                      ])
+                    }
+                    className="px-3 py-1.5 rounded-xl bg-indigo-600 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Channel / Group
+                  </button>
+                </div>
+
+                <div className="space-y-2.5">
+                  {forceJoinChannelsDraft.map((ch, idx) => (
+                    <div
+                      key={ch.id || idx}
+                      className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 grid grid-cols-1 lg:grid-cols-12 gap-2 items-center text-xs"
+                    >
+                      <label className="lg:col-span-1 flex items-center gap-1.5 font-semibold cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={ch.enabled}
+                          onChange={(e) =>
+                            setForceJoinChannelsDraft((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, enabled: e.target.checked } : item))
+                            )
+                          }
+                          className="rounded"
+                        />
+                        <span className="text-[11px]">On</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={ch.label}
+                        onChange={(e) =>
+                          setForceJoinChannelsDraft((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, label: e.target.value } : item))
+                          )
+                        }
+                        placeholder="Display Name (e.g. Support Group)"
+                        className="lg:col-span-3 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      />
+                      <input
+                        type="text"
+                        value={ch.chatId}
+                        onChange={(e) =>
+                          setForceJoinChannelsDraft((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, chatId: e.target.value } : item))
+                          )
+                        }
+                        placeholder="@username or -100..."
+                        className="lg:col-span-3 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                      />
+                      <input
+                        type="text"
+                        value={ch.inviteUrl}
+                        onChange={(e) =>
+                          setForceJoinChannelsDraft((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, inviteUrl: e.target.value } : item))
+                          )
+                        }
+                        placeholder="https://t.me/..."
+                        className="lg:col-span-3 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
+                      />
+                      <div className="lg:col-span-2 flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleTestForceJoinChannel(idx)}
+                          disabled={testingForceJoinIdx !== null}
+                          className="px-2.5 py-1.5 rounded-lg bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 font-semibold text-[11px] hover:bg-sky-100 cursor-pointer disabled:opacity-50"
+                        >
+                          {testingForceJoinIdx === idx ? 'Testing...' : 'Test'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setForceJoinChannelsDraft((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="p-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/60 text-rose-600 hover:bg-rose-100 cursor-pointer"
+                          title="Remove Force-Join Channel"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  {forceJoinChannelsDraft.length === 0 && (
+                    <div className="text-xs text-slate-500 p-2">
+                      No mandatory force-join channels configured. Click "Add Channel / Group" to require membership.
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
                 <div>
                   <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                    Support Discussion Group URL (@Cashvibehelp)
+                    Primary Support Group URL
                   </label>
                   <input
                     type="text"
                     value={supportGroupUrlInput}
                     onChange={(e) => setSupportGroupUrlInput(e.target.value)}
-                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                    Official Updates Channel URL (@cashvibeUpdates)
-                  </label>
-                  <input
-                    type="text"
-                    value={updatesChannelUrlInput}
-                    onChange={(e) => setUpdatesChannelUrlInput(e.target.value)}
                     className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono"
                   />
                 </div>

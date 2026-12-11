@@ -39,6 +39,7 @@ import {
 } from '../utils/format';
 import {
   apiFetch,
+  resolveApiUrl,
   getTelegramInitData,
   getMiniAppSessionToken,
   getClientDeviceFingerprintPayload,
@@ -84,6 +85,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
 
   // Task Modal & Device Image Proof State (Never asks user for image URLs or Telegram links)
   const [selectedTask, setSelectedTask] = useState<any | null>(null);
+  const [previewStepImageUrl, setPreviewStepImageUrl] = useState<string | null>(null);
   const [showTutorialPlayer, setShowTutorialPlayer] = useState(false);
   const [taskCategoryFilter, setTaskCategoryFilter] = useState<string>('ALL');
   const [watchCountdown, setWatchCountdown] = useState<number | null>(null);
@@ -157,9 +159,33 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     user?.account_status === 'RESTRICTED' ||
     user?.risk_tier === 'RESTRICTED';
 
+  const liveForceJoinChannels: Array<{
+    id?: string;
+    label: string;
+    chatId: string;
+    inviteUrl: string;
+    isMember?: boolean;
+  }> = Array.isArray(appState?.forceJoinStatus?.channels) && appState.forceJoinStatus.channels.length > 0
+    ? appState.forceJoinStatus.channels
+    : Array.isArray(config?.activeForceJoinChannels) && config.activeForceJoinChannels.length > 0
+    ? config.activeForceJoinChannels
+    : [
+        {
+          id: 'fj_support',
+          label: 'CashVibe Support Group',
+          chatId: config?.mandatoryDiscussionGroup || '@Cashvibehelp',
+          inviteUrl: config?.supportGroupUrl || config?.discussionGroupUrl || 'https://t.me/Cashvibehelp',
+        },
+      ];
+
   const supportGroupUrl =
-    config?.supportGroupUrl || config?.discussionGroupUrl || 'https://t.me/Cashvibehelp';
-  const updatesChannelUrl = config?.updatesChannelUrl || 'https://t.me/cashvibeUpdates';
+    config?.supportGroupUrl ||
+    config?.discussionGroupUrl ||
+    liveForceJoinChannels[0]?.inviteUrl ||
+    'https://t.me/Cashvibehelp';
+  const rawUpdatesUrl = config?.updatesChannelUrl || config?.updateChannelUrl || '';
+  const updatesChannelUrl =
+    rawUpdatesUrl && !/cashvibeupdates/i.test(String(rawUpdatesUrl)) ? String(rawUpdatesUrl) : '';
 
   const minReferralsRequiredForWithdrawal = Math.max(
     2,
@@ -175,6 +201,17 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
   );
   const isWithdrawalReferralEligible = qualifiedReferralsCount >= minReferralsRequiredForWithdrawal;
 
+  const handleActionApiError = async (data: any, fallbackMessage: string) => {
+    showToast(data?.error?.message || fallbackMessage, 'error');
+    if (data?.error?.code === 'FORCE_JOIN_REQUIRED') {
+      setSelectedTask(null);
+      setSpinModalOpen(false);
+      setScratchModalOpen(false);
+      setWithdrawModalOpen(false);
+      await onRefresh();
+    }
+  };
+
   // Handlers
   const handleVerifyChannels = async () => {
     setVerifyingChannelsLoading(true);
@@ -186,6 +223,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
         await onRefresh();
       } else {
         showToast(data.error?.message || 'Channel membership verification failed', 'error');
+        await onRefresh();
       }
     } finally {
       setVerifyingChannelsLoading(false);
@@ -236,7 +274,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
         });
         const data = await res.json();
         if (!data.ok && data.error?.message) {
-          showToast(data.error.message, 'error');
+          await handleActionApiError(data, 'Unable to start task');
         }
       } catch {
         // Non-blocking background start tracking
@@ -279,7 +317,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
       showToast(data.message, 'success');
       await onRefresh();
     } else {
-      showToast(data.error?.message || 'Unable to claim daily check-in', 'error');
+      await handleActionApiError(data, 'Unable to claim daily check-in');
     }
   };
 
@@ -292,7 +330,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
       const res = await apiFetch('/api/v1/rewards/spin', { method: 'POST', headers: apiHeaders });
       const data = await res.json();
       if (!data.ok) {
-        showToast(data.error?.message || 'Unable to spin right now', 'error');
+        await handleActionApiError(data, 'Unable to spin right now');
         setSpinning(false);
         return;
       }
@@ -323,7 +361,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
       const res = await apiFetch('/api/v1/rewards/scratch', { method: 'POST', headers: apiHeaders });
       const data = await res.json();
       if (!data.ok) {
-        showToast(data.error?.message || 'Unable to scratch card right now', 'error');
+        await handleActionApiError(data, 'Unable to scratch card right now');
         setScratchLoading(false);
         return;
       }
@@ -355,7 +393,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
         setGiftCodeInput('');
         await onRefresh();
       } else {
-        showToast(data.error?.message || 'Gift code invalid', 'error');
+        await handleActionApiError(data, 'Gift code invalid');
       }
     } finally {
       setRedeemingGift(false);
@@ -375,7 +413,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
         setSelectedTask(null);
         await onRefresh();
       } else {
-        showToast(data.error?.message || 'Verification failed', 'error');
+        await handleActionApiError(data, 'Verification failed');
       }
     } finally {
       setSubmittingTask(false);
@@ -549,7 +587,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
         setProofImageSize(0);
         await onRefresh();
       } else {
-        showToast(data.error?.message || 'Failed to submit proof', 'error');
+        await handleActionApiError(data, 'Failed to submit proof');
       }
     } finally {
       setSubmittingTask(false);
@@ -577,7 +615,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
       setWithdrawModalOpen(false);
       await onRefresh();
     } else {
-      showToast(data.error?.message || 'Withdrawal request failed', 'error');
+      await handleActionApiError(data, 'Withdrawal request failed');
     }
   };
 
@@ -591,7 +629,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
       showToast(data.message, 'success');
       await onRefresh();
     } else {
-      showToast(data.error?.message || 'Could not claim achievement', 'error');
+      await handleActionApiError(data, 'Could not claim achievement');
     }
   };
 
@@ -760,7 +798,10 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     );
   }
 
-  const isCommunityVerified = Boolean(user.discussion_group_verified && user.updates_channel_verified);
+  const isCommunityVerified =
+    appState?.forceJoinStatus !== undefined
+      ? Boolean(appState.forceJoinStatus.allJoined)
+      : Boolean(user.discussion_group_verified && user.updates_channel_verified);
   const isDeviceBoundAndVerified = Boolean(user.device_verified) && !isRestrictedDuplicate;
 
   // ============================================================================
@@ -884,7 +925,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
                     1
                   </span>
                   <h3 className="font-display font-bold text-sm text-slate-900 dark:text-white">
-                    Mandatory Official Channel & Support Group
+                    Mandatory CashVibe Community Membership
                   </h3>
                 </div>
                 <span
@@ -899,41 +940,45 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
               </div>
 
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                Join both official CashVibe destinations to receive instant payout alerts, gift codes, and moderator support:
+                Stay joined in our required Telegram destination{liveForceJoinChannels.length > 1 ? 's' : ''} below to unlock and keep access to tasks, bonuses, and payouts:
               </p>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <a
-                  href={updatesChannelUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 flex items-center justify-between hover:border-indigo-400 transition-colors"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <Megaphone className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                    <div>
-                      <div className="font-bold text-xs text-slate-900 dark:text-white">@cashvibeUpdates</div>
-                      <div className="text-[10px] text-slate-500">Official Updates Channel</div>
-                    </div>
-                  </div>
-                  <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
-                </a>
-
-                <a
-                  href={supportGroupUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 flex items-center justify-between hover:border-emerald-400 transition-colors"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <MessageCircle className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                    <div>
-                      <div className="font-bold text-xs text-slate-900 dark:text-white">@Cashvibehelp</div>
-                      <div className="text-[10px] text-slate-500">Official Support Group</div>
-                    </div>
-                  </div>
-                  <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
-                </a>
+              <div className={`grid grid-cols-1 ${liveForceJoinChannels.length > 1 ? 'sm:grid-cols-2' : ''} gap-2.5`}>
+                {liveForceJoinChannels.map((ch, idx) => {
+                  const joined = ch.isMember === true;
+                  return (
+                    <a
+                      key={ch.id || ch.chatId || idx}
+                      href={ch.inviteUrl || supportGroupUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className={`p-3 rounded-xl border flex items-center justify-between transition-colors ${
+                        joined
+                          ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800'
+                          : 'bg-slate-50 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 hover:border-emerald-400'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <MessageCircle
+                          className={`w-4 h-4 shrink-0 ${
+                            joined
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-indigo-600 dark:text-indigo-400'
+                          }`}
+                        />
+                        <div className="min-w-0">
+                          <div className="font-bold text-xs text-slate-900 dark:text-white truncate">
+                            {ch.chatId || ch.label}
+                          </div>
+                          <div className="text-[10px] text-slate-500 truncate">
+                            {ch.label} {joined ? '· Joined ✓' : '· Tap to Join'}
+                          </div>
+                        </div>
+                      </div>
+                      <ExternalLink className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    </a>
+                  );
+                })}
               </div>
 
               {!isCommunityVerified && (
@@ -943,8 +988,8 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
                   className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-sm cursor-pointer disabled:opacity-50"
                 >
                   {verifyingChannelsLoading
-                    ? 'Verifying Community Membership...'
-                    : '✅ I Have Joined Both — Verify Community Membership'}
+                    ? 'Checking Live Telegram Membership...'
+                    : '✅ I Have Joined — Verify Membership Now'}
                 </button>
               )}
             </div>
@@ -1108,15 +1153,17 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
                     <MessageCircle className="w-3 h-3 text-emerald-300" />
                     Support Group
                   </a>
-                  <a
-                    href={updatesChannelUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="px-2.5 py-1 rounded-lg bg-white/20 backdrop-blur-md text-white font-semibold text-[11px] flex items-center gap-1 hover:bg-white/30"
-                  >
-                    <Megaphone className="w-3 h-3 text-amber-300" />
-                    Update Channel
-                  </a>
+                  {updatesChannelUrl && (
+                    <a
+                      href={updatesChannelUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-2.5 py-1 rounded-lg bg-white/20 backdrop-blur-md text-white font-semibold text-[11px] flex items-center gap-1 hover:bg-white/30"
+                    >
+                      <Megaphone className="w-3 h-3 text-amber-300" />
+                      Update Channel
+                    </a>
+                  )}
                 </div>
               </div>
             </div>
@@ -1857,7 +1904,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
                 </p>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className={`grid ${updatesChannelUrl ? 'grid-cols-2' : 'grid-cols-1'} gap-2`}>
                 <a
                   href={supportGroupUrl}
                   target="_blank"
@@ -1867,15 +1914,17 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
                   <MessageCircle className="w-4 h-4 text-blue-600" />
                   Support Group
                 </a>
-                <a
-                  href={updatesChannelUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="py-2.5 px-3 rounded-xl bg-slate-950/40 backdrop-blur-md border border-white/25 text-white font-bold text-xs flex items-center justify-center gap-1.5 hover:bg-slate-950/60 transition-colors"
-                >
-                  <Megaphone className="w-4 h-4 text-amber-300" />
-                  Update Channel
-                </a>
+                {updatesChannelUrl && (
+                  <a
+                    href={updatesChannelUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="py-2.5 px-3 rounded-xl bg-slate-950/40 backdrop-blur-md border border-white/25 text-white font-bold text-xs flex items-center justify-center gap-1.5 hover:bg-slate-950/60 transition-colors"
+                  >
+                    <Megaphone className="w-4 h-4 text-amber-300" />
+                    Update Channel
+                  </a>
+                )}
               </div>
             </div>
           </div>
@@ -2242,13 +2291,27 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
                           </a>
                         )}
                         {step.imageUrl && (
-                          <div className="mt-1.5 w-full max-h-32 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewStepImageUrl(
+                                step.imageUrl.startsWith('/api/')
+                                  ? resolveApiUrl(step.imageUrl)
+                                  : step.imageUrl
+                              )
+                            }
+                            className="mt-2 block w-full rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 transition-colors text-left cursor-pointer"
+                          >
                             <SafeIllustratedImage
                               src={step.imageUrl}
-                              alt={`Step ${idx + 1} guide`}
-                              className="w-full h-28 object-cover"
+                              alt={`Step ${idx + 1} demo screenshot`}
+                              className="w-full max-h-64 object-contain bg-slate-100/70 dark:bg-slate-950/60"
                             />
-                          </div>
+                            <div className="px-2.5 py-1.5 text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 flex items-center justify-between bg-slate-50 dark:bg-slate-900/90 border-t border-slate-200/70 dark:border-slate-800">
+                              <span>Demo Screenshot · Step {step.stepNumber || idx + 1}</span>
+                              <span>Tap to zoom</span>
+                            </div>
+                          </button>
                         )}
                       </div>
                     </div>
@@ -2259,16 +2322,48 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
 
             {/* PROOF SUBMISSION SECTION (PHOTO / VIDEO / BOTH / NONE) */}
             {selectedTask.proof_requirement === 'NONE' ||
-            selectedTask.verification_type === 'AUTO_TELEGRAM_JOIN' ? (
-              <button
-                onClick={() => handleAutoVerifyTask(selectedTask)}
-                disabled={submittingTask || isRestrictedDuplicate}
-                className="w-full py-3 rounded-2xl bg-gradient-to-r from-sky-500 to-blue-600 text-white font-bold text-xs sm:text-sm shadow-md disabled:opacity-50 cursor-pointer"
-              >
-                {submittingTask
-                  ? 'Verifying Completion...'
-                  : `Verify & Claim ${formatPaise(selectedTask.reward_paise)} Instantly`}
-              </button>
+            selectedTask.category === 'TELEGRAM_JOIN' ||
+            selectedTask.verification_type === 'AUTO_TELEGRAM_JOIN' ||
+            selectedTask.verification_type === 'TELEGRAM_CHAT_MEMBER' ? (
+              <div className="space-y-2.5">
+                {(selectedTask.target_channel_username ||
+                  selectedTask.telegram_target_chat_id ||
+                  selectedTask.target_url) && (
+                  <div className="p-3 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 flex items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-bold text-sky-900 dark:text-sky-200 truncate">
+                        Target: {selectedTask.target_channel_username || selectedTask.telegram_target_chat_id || 'Telegram Channel'}
+                      </div>
+                      <div className="text-[11px] text-sky-700 dark:text-sky-300">
+                        Join on Telegram first. Membership is verified live before reward credit.
+                      </div>
+                    </div>
+                    {(selectedTask.target_url || selectedTask.telegram_invite_link || selectedTask.target_channel_username) && (
+                      <a
+                        href={
+                          selectedTask.target_url ||
+                          selectedTask.telegram_invite_link ||
+                          `https://t.me/${String(selectedTask.target_channel_username || '').replace(/^@/, '')}`
+                        }
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-3 py-1.5 rounded-lg bg-sky-600 text-white font-bold text-[11px] shrink-0 flex items-center gap-1"
+                      >
+                        Join <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
+                )}
+                <button
+                  onClick={() => handleAutoVerifyTask(selectedTask)}
+                  disabled={submittingTask || isRestrictedDuplicate}
+                  className="w-full py-3 rounded-2xl bg-gradient-to-r from-sky-500 to-blue-600 text-white font-bold text-xs sm:text-sm shadow-md disabled:opacity-50 cursor-pointer"
+                >
+                  {submittingTask
+                    ? 'Verifying Telegram Membership...'
+                    : `Verify Channel Membership & Claim ${formatPaise(selectedTask.reward_paise)}`}
+                </button>
+              </div>
             ) : selectedTask.verification_type === 'AUTO_TIMER_CHECK' ? (
               <div className="space-y-2.5">
                 {watchCountdown === null ? (
@@ -2680,6 +2775,33 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
                 Submit Withdrawal Request
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* FULLSCREEN STEP DEMO SCREENSHOT LIGHTBOX */}
+      {previewStepImageUrl && (
+        <div
+          className="fixed inset-0 z-[70] bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setPreviewStepImageUrl(null)}
+        >
+          <div
+            className="relative max-w-2xl w-full max-h-[88vh] flex flex-col items-center gap-2"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setPreviewStepImageUrl(null)}
+              className="self-end p-2 rounded-full bg-white/15 hover:bg-white/25 text-white cursor-pointer"
+              aria-label="Close image preview"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <img
+              src={previewStepImageUrl}
+              alt="Task step demo screenshot enlarged"
+              className="max-h-[78vh] w-auto max-w-full object-contain rounded-2xl border border-white/15 shadow-2xl bg-slate-900"
+            />
           </div>
         </div>
       )}

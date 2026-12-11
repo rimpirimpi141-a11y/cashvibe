@@ -26,6 +26,7 @@ import {
   formatPaiseToRupees,
   getPlatformConfig
 } from './ledger.js';
+import { normalizeForceJoinChannels } from './edge-core.js';
 
 function getTodayIstString() {
   const now = new Date();
@@ -150,16 +151,17 @@ export function processCashVibeBotInteraction(
   const todayKey = getTodayIstString();
   const platformConfig = getPlatformConfig(db);
 
-  const mandatoryUpdatesChannel =
-    platformConfig.mandatoryChannelUsername ||
-    process.env.MANDATORY_UPDATES_CHANNEL_ID ||
-    OFFICIAL_TELEGRAM_LINKS.channelUsername;
-  const mandatoryDiscussionGroup =
-    platformConfig.supportGroupUsername ||
-    process.env.MANDATORY_DISCUSSION_GROUP_ID ||
-    OFFICIAL_TELEGRAM_LINKS.supportUsername;
-  const updatesChannelUrl = platformConfig.mandatoryChannelLink || OFFICIAL_TELEGRAM_LINKS.channelLink;
-  const supportGroupUrl = platformConfig.supportGroupLink || OFFICIAL_TELEGRAM_LINKS.supportLink;
+  const activeForceJoinChannels = normalizeForceJoinChannels(platformConfig).filter((c) => c.enabled !== false);
+  const primaryGroup = activeForceJoinChannels[0] || {
+    label: 'CashVibe Support Group',
+    chatId: OFFICIAL_TELEGRAM_LINKS.supportUsername,
+    inviteUrl: OFFICIAL_TELEGRAM_LINKS.supportLink,
+  };
+  const secondaryChannel = activeForceJoinChannels[1] || null;
+  const mandatoryDiscussionGroup = primaryGroup.chatId || OFFICIAL_TELEGRAM_LINKS.supportUsername;
+  const supportGroupUrl = primaryGroup.inviteUrl || OFFICIAL_TELEGRAM_LINKS.supportLink;
+  const mandatoryUpdatesChannel = secondaryChannel?.chatId || '';
+  const updatesChannelUrl = secondaryChannel?.inviteUrl || '';
   const botUsername = (
     platformConfig.botUsername ||
     process.env.TELEGRAM_BOT_USERNAME ||
@@ -639,16 +641,20 @@ export function processCashVibeBotInteraction(
     }
 
     case '/support': {
+      const channelLines = activeForceJoinChannels
+        .map((ch) => `• *${ch.label}*: ${ch.chatId}`)
+        .join('\n');
+      const channelButtons = activeForceJoinChannels.map((ch) => [
+        { text: `💬 Join ${ch.label} (${ch.chatId})`, url: ch.inviteUrl, style: 'primary' }
+      ]);
       return {
         text:
           `💬 *CashVibe Official Support & Community*\n\n` +
           `Need assistance with task verification, device replacement requests, or UPI payouts?\n\n` +
-          `• *Official Support Group*: ${mandatoryDiscussionGroup}\n` +
-          `• *Official Updates Channel*: ${mandatoryUpdatesChannel}\n` +
+          `${channelLines}\n` +
           `• *Direct Mini App*: ${miniAppDirectLink}`,
         inlineButtons: [
-          [{ text: '💬 Join Support Group (@Cashvibehelp)', url: supportGroupUrl, style: 'danger' }],
-          [{ text: '📢 Join Updates Channel (@cashvibeUpdates)', url: updatesChannelUrl, style: 'primary' }],
+          ...channelButtons,
           [{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink, style: 'success' }]
         ],
         attachPersistentKeyboard: true,
@@ -711,6 +717,7 @@ export function processCashVibeBotInteraction(
     case '/start':
     default: {
       const isChannelVerified = Boolean(user.discussion_group_verified && user.updates_channel_verified);
+      const requiredLabelList = activeForceJoinChannels.map((c) => `${c.label} (${c.chatId})`).join(' and ') || mandatoryDiscussionGroup;
       const welcomeText =
         `✨ *Welcome to CashVibe, ${user.first_name}!*\n\n` +
         `Earn real UPI cash by completing verified tasks, daily check-ins, spin wheels, scratch cards, and referrals!\n\n` +
@@ -720,7 +727,7 @@ export function processCashVibeBotInteraction(
         `• 🛡️ *Device Security*: ${user.device_verified ? '✅ Verified' : '⚠️ Verify on First App Open'}\n\n` +
         (isChannelVerified
           ? `Use the *colourful bottom menu buttons* anytime or tap below to launch the CashVibe Mini App:`
-          : `⚠️ *Step 1*: Join our mandatory Updates Channel (${mandatoryUpdatesChannel}) and Support Group (${mandatoryDiscussionGroup}), then tap *Verify* or open the Mini App below:`);
+          : `⚠️ *Step 1*: Join ${requiredLabelList}, then tap *Verify* or open the Mini App below:`);
 
       const inlineButtons = isChannelVerified
         ? [
@@ -730,7 +737,7 @@ export function processCashVibeBotInteraction(
               { text: '🎁 Daily Bonus', callbackData: '/bonus', style: 'primary' }
             ],
             [
-              { text: '📢 Updates Channel', url: updatesChannelUrl, style: 'primary' },
+              ...(updatesChannelUrl ? [{ text: '📢 Updates Channel', url: updatesChannelUrl, style: 'primary' }] : []),
               { text: '💬 Support Group', url: supportGroupUrl, style: 'danger' }
             ],
             ...(isBotAdmin
@@ -739,9 +746,10 @@ export function processCashVibeBotInteraction(
           ]
         : [
             [{ text: '🚀 Launch CashVibe Mini App', url: miniAppDirectLink, style: 'success' }],
-            [{ text: `📢 Join ${mandatoryUpdatesChannel}`, url: updatesChannelUrl, style: 'primary' }],
-            [{ text: `💬 Join ${mandatoryDiscussionGroup}`, url: supportGroupUrl, style: 'primary' }],
-            [{ text: '✅ I Have Joined Both — Verify Now', callbackData: 'cb:verify_force_join', style: 'success' }],
+            ...activeForceJoinChannels.map((ch) => [
+              { text: `📢 Join ${ch.label} (${ch.chatId})`, url: ch.inviteUrl, style: 'primary' }
+            ]),
+            [{ text: '✅ I Have Joined — Verify Now', callbackData: 'cb:verify_force_join', style: 'success' }],
             ...(isBotAdmin
               ? [[{ text: '🛡️ Open In-Bot Admin Control Panel', callbackData: '/admin', style: 'danger' }]]
               : [])
@@ -822,6 +830,9 @@ export function createCashVibeGrammyBot(token, db, appUrl = MINI_APP_DIRECT_LINK
   });
 
   bot.on('callback_query:data', async (ctx) => {
+    // Strictly ignore group/supergroup/channel callbacks so bot stays silent in groups
+    if (ctx.chat?.type && ctx.chat.type !== 'private') return;
+
     // 1. Immediately clear loading spinner on Telegram button (<100ms)
     await ctx.answerCallbackQuery().catch(() => {});
 

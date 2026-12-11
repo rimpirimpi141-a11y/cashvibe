@@ -5,6 +5,7 @@
  */
 
 import crypto from 'node:crypto';
+import { normalizeForceJoinChannels } from './edge-core.js';
 
 export function assertPositiveIntegerPaise(amountPaise, label = 'amount_paise') {
   if (typeof amountPaise !== 'number' || !Number.isInteger(amountPaise) || amountPaise <= 0) {
@@ -273,17 +274,28 @@ export function getPlatformConfig(db) {
     parsed = {};
   }
   const botUrl = parsed.officialBotUrl || parsed.botUrl || 'https://t.me/CashVibeofficialbot';
-  const updatesUrl = parsed.updateChannelUrl || parsed.updatesChannelUrl || 'https://t.me/cashvibeUpdates';
-  const supportUrl = parsed.supportGroupUrl || parsed.discussionGroupUrl || 'https://t.me/Cashvibehelp';
+  const forceJoinChannels = normalizeForceJoinChannels(parsed);
+  const activeForceJoinChannels = forceJoinChannels.filter((c) => c.enabled !== false);
+  const primarySupport =
+    activeForceJoinChannels.find((c) => /help|support|group|chat|discuss/i.test(`${c.label} ${c.chatId}`)) ||
+    activeForceJoinChannels[0] ||
+    null;
+  const secondaryUpdates =
+    activeForceJoinChannels.find((c) => primarySupport && c.id !== primarySupport.id) || null;
+  const supportUrl =
+    primarySupport?.inviteUrl || parsed.supportGroupUrl || parsed.discussionGroupUrl || 'https://t.me/Cashvibehelp';
+  const updatesUrl = secondaryUpdates?.inviteUrl || '';
   return {
     ...parsed,
     botUsername: parsed.botUsername || 'CashVibeofficialbot',
     botUrl,
     officialBotUrl: botUrl,
-    mandatoryUpdatesChannel: parsed.mandatoryUpdatesChannel || '@cashvibeUpdates',
+    forceJoinChannels,
+    activeForceJoinChannels,
+    mandatoryUpdatesChannel: secondaryUpdates?.chatId || '',
     updatesChannelUrl: updatesUrl,
     updateChannelUrl: updatesUrl,
-    mandatoryDiscussionGroup: parsed.mandatoryDiscussionGroup || '@Cashvibehelp',
+    mandatoryDiscussionGroup: primarySupport?.chatId || parsed.mandatoryDiscussionGroup || '@Cashvibehelp',
     supportGroupUrl: supportUrl,
     discussionGroupUrl: supportUrl,
     minReferralsForWithdrawal: Math.max(2, Math.trunc(Number(parsed.minReferralsForWithdrawal ?? 2))),

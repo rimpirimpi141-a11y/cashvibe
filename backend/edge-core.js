@@ -18,12 +18,129 @@ export const OFFICIAL_TELEGRAM_LINKS = {
   botUsername: '@CashVibeofficialbot',
   botLink: 'https://t.me/CashVibeofficialbot',
   miniAppDirectLink: 'https://t.me/CashVibeofficialbot/CASHVIBE',
-  channelUsername: '@cashvibeUpdates',
-  channelLink: 'https://t.me/cashvibeUpdates',
+  channelUsername: '',
+  channelLink: '',
   supportUsername: '@Cashvibehelp',
   supportLink: 'https://t.me/Cashvibehelp',
   privateProofChannelInviteLink: 'https://t.me/+X8UMeAAey_xjOTll'
 };
+
+export const BROKEN_LEGACY_CHANNEL_HANDLES = new Set(['@cashvibeupdates', 'cashvibeupdates']);
+
+export function extractTelegramChatIdFromInput(rawInput) {
+  const val = String(rawInput || '').trim();
+  if (!val) return '';
+  // Numeric Telegram chat ID (-100... or negative group ID)
+  if (/^-100\d{5,}$/.test(val) || /^-\d{5,}$/.test(val)) {
+    return val;
+  }
+  // Direct @username
+  if (/^@[A-Za-z][A-Za-z0-9_]{3,31}$/.test(val)) {
+    return val;
+  }
+  // Public t.me/username link (exclude private invite links like t.me/+... or t.me/joinchat/...)
+  const urlMatch = val.match(/(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/([A-Za-z][A-Za-z0-9_]{3,31})(?:[/?#]|$)/i);
+  if (urlMatch && urlMatch[1]) {
+    const slug = urlMatch[1];
+    if (slug.toLowerCase() !== 'joinchat' && slug.toLowerCase() !== 'c' && slug.toLowerCase() !== 's') {
+      return `@${slug}`;
+    }
+  }
+  // Bare valid Telegram username without @
+  if (/^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(val)) {
+    return `@${val}`;
+  }
+  return '';
+}
+
+export function normalizeTelegramInviteUrl(rawUrl, fallbackChatId = '') {
+  const val = String(rawUrl || '').trim();
+  if (val) {
+    if (/^https?:\/\/(t\.me|telegram\.me)\//i.test(val)) {
+      return val;
+    }
+    if (/^(t\.me|telegram\.me)\//i.test(val)) {
+      return `https://${val}`;
+    }
+    if (/^@[A-Za-z][A-Za-z0-9_]{3,31}$/.test(val)) {
+      return `https://t.me/${val.slice(1)}`;
+    }
+  }
+  const cleanChat = String(fallbackChatId || '').trim();
+  if (cleanChat.startsWith('@')) {
+    return `https://t.me/${cleanChat.slice(1)}`;
+  }
+  return '';
+}
+
+export function normalizeForceJoinChannels(parsedConfig = {}) {
+  const cfg = parsedConfig || {};
+  const result = [];
+  const seenChatIds = new Set();
+
+  const pushChannel = (item, fallbackIdx) => {
+    if (!item || typeof item !== 'object') return;
+    const rawChat = String(item.chatId || item.username || item.handle || '').trim();
+    const rawUrl = String(item.inviteUrl || item.url || '').trim();
+    const chatId = extractTelegramChatIdFromInput(rawChat) || extractTelegramChatIdFromInput(rawUrl);
+    if (!chatId) return;
+    const dedupKey = chatId.toLowerCase();
+    if (seenChatIds.has(dedupKey)) return;
+    seenChatIds.add(dedupKey);
+    const inviteUrl = normalizeTelegramInviteUrl(rawUrl, chatId);
+    if (!inviteUrl) return;
+    const label = String(item.label || item.title || (chatId.startsWith('@') ? chatId : `Official Channel ${fallbackIdx + 1}`)).trim();
+    result.push({
+      id: String(item.id || `fj_${fallbackIdx + 1}`).trim(),
+      label,
+      chatId,
+      inviteUrl,
+      enabled: item.enabled !== false,
+    });
+  };
+
+  if (Array.isArray(cfg.forceJoinChannels)) {
+    cfg.forceJoinChannels.slice(0, 8).forEach((ch, idx) => pushChannel(ch, idx));
+    return result;
+  }
+
+  // Legacy fallback: build cleanly from support group + optional real updates channel
+  // Never include the broken placeholder `@cashvibeUpdates` which triggers "Sorry, this chat doesn't seem to exist".
+  const rawUpdatesHandle = String(cfg.mandatoryUpdatesChannel || cfg.mandatoryChannelUsername || '').trim();
+  const rawUpdatesUrl = String(cfg.updatesChannelUrl || cfg.updateChannelUrl || cfg.mandatoryChannelLink || '').trim();
+  const updatesChatId = extractTelegramChatIdFromInput(rawUpdatesHandle) || extractTelegramChatIdFromInput(rawUpdatesUrl);
+  if (updatesChatId && !BROKEN_LEGACY_CHANNEL_HANDLES.has(updatesChatId.toLowerCase())) {
+    pushChannel(
+      {
+        id: 'fj_updates_channel',
+        label: 'Official Updates Channel',
+        chatId: updatesChatId,
+        inviteUrl: normalizeTelegramInviteUrl(rawUpdatesUrl, updatesChatId),
+        enabled: true,
+      },
+      0
+    );
+  }
+
+  const rawSupportHandle = String(cfg.mandatoryDiscussionGroup || cfg.supportGroupUsername || '@Cashvibehelp').trim();
+  const rawSupportUrl = String(cfg.supportGroupUrl || cfg.discussionGroupUrl || OFFICIAL_TELEGRAM_LINKS.supportLink).trim();
+  const supportChatId =
+    extractTelegramChatIdFromInput(rawSupportHandle) ||
+    extractTelegramChatIdFromInput(rawSupportUrl) ||
+    '@Cashvibehelp';
+  pushChannel(
+    {
+      id: 'fj_support_group',
+      label: 'Official Support Group',
+      chatId: supportChatId,
+      inviteUrl: normalizeTelegramInviteUrl(rawSupportUrl, supportChatId) || OFFICIAL_TELEGRAM_LINKS.supportLink,
+      enabled: true,
+    },
+    1
+  );
+
+  return result;
+}
 
 export const PERSISTENT_BOT_REPLY_KEYBOARD = {
   keyboard: [

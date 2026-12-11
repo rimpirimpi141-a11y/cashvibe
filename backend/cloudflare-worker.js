@@ -13,6 +13,10 @@ import {
   SUPER_OWNER_LOGIN_ID,
   MINI_APP_DIRECT_LINK,
   OFFICIAL_TELEGRAM_LINKS,
+  BROKEN_LEGACY_CHANNEL_HANDLES,
+  extractTelegramChatIdFromInput,
+  normalizeTelegramInviteUrl,
+  normalizeForceJoinChannels,
   PERSISTENT_BOT_REPLY_KEYBOARD,
   ADMIN_BOT_REPLY_KEYBOARD,
   getPersistentBotReplyKeyboard,
@@ -309,8 +313,33 @@ async function getD1PlatformConfig(d1, env = null, forceRefresh = false) {
   }
 
   const botUrl = parsed.officialBotUrl || parsed.botUrl || OFFICIAL_TELEGRAM_LINKS.botLink;
-  const updatesUrl = parsed.updateChannelUrl || parsed.updatesChannelUrl || parsed.mandatoryChannelLink || OFFICIAL_TELEGRAM_LINKS.channelLink;
-  const supportUrl = parsed.supportGroupUrl || parsed.discussionGroupUrl || OFFICIAL_TELEGRAM_LINKS.supportLink;
+  const forceJoinChannels = normalizeForceJoinChannels(parsed);
+  const activeForceJoinChannels = forceJoinChannels.filter((ch) => ch.enabled !== false && ch.chatId && ch.inviteUrl);
+
+  const supportChannelObj =
+    activeForceJoinChannels.find((ch) => String(ch.id || '').includes('support') || String(ch.chatId || '').toLowerCase() === '@cashvibehelp') ||
+    forceJoinChannels.find((ch) => String(ch.id || '').includes('support')) ||
+    null;
+  const updatesChannelObj =
+    activeForceJoinChannels.find((ch) => ch !== supportChannelObj) ||
+    forceJoinChannels.find((ch) => ch !== supportChannelObj) ||
+    null;
+
+  const rawUpdatesHandle = String(parsed.mandatoryUpdatesChannel || parsed.mandatoryChannelUsername || '').trim();
+  const cleanUpdatesHandle =
+    updatesChannelObj?.chatId ||
+    (rawUpdatesHandle && !BROKEN_LEGACY_CHANNEL_HANDLES.has(rawUpdatesHandle.toLowerCase()) ? rawUpdatesHandle : '');
+  const updatesUrl =
+    updatesChannelObj?.inviteUrl ||
+    (cleanUpdatesHandle ? normalizeTelegramInviteUrl(parsed.updateChannelUrl || parsed.updatesChannelUrl || parsed.mandatoryChannelLink || '', cleanUpdatesHandle) : '');
+  const supportHandle =
+    supportChannelObj?.chatId ||
+    String(parsed.mandatoryDiscussionGroup || parsed.supportGroupUsername || '@Cashvibehelp').trim();
+  const supportUrl =
+    supportChannelObj?.inviteUrl ||
+    normalizeTelegramInviteUrl(parsed.supportGroupUrl || parsed.discussionGroupUrl || OFFICIAL_TELEGRAM_LINKS.supportLink, supportHandle) ||
+    OFFICIAL_TELEGRAM_LINKS.supportLink;
+
   const miniAppDirectLink =
     env?.MINI_APP_DIRECT_LINK ||
     parsed.miniAppDirectLink ||
@@ -322,10 +351,12 @@ async function getD1PlatformConfig(d1, env = null, forceRefresh = false) {
     botUrl,
     officialBotUrl: botUrl,
     miniAppDirectLink,
-    mandatoryUpdatesChannel: parsed.mandatoryUpdatesChannel || parsed.mandatoryChannelUsername || '@cashvibeUpdates',
+    forceJoinChannels,
+    activeForceJoinChannels,
+    mandatoryUpdatesChannel: cleanUpdatesHandle,
     updatesChannelUrl: updatesUrl,
     updateChannelUrl: updatesUrl,
-    mandatoryDiscussionGroup: parsed.mandatoryDiscussionGroup || parsed.supportGroupUsername || '@Cashvibehelp',
+    mandatoryDiscussionGroup: supportHandle,
     supportGroupUrl: supportUrl,
     discussionGroupUrl: supportUrl,
     minReferralsForWithdrawal: Math.max(2, Math.trunc(Number(parsed.minReferralsForWithdrawal ?? 2))),
@@ -800,8 +831,12 @@ async function getD1WithdrawalEligibility(d1, userId, config = null) {
 
 async function checkTelegramChatMembership(botToken, chatIdentifier, telegramUserId) {
   const cleanToken = String(botToken || '').trim();
+  const cleanChat = String(chatIdentifier || '').trim();
+  if (!cleanToken || !cleanChat || !telegramUserId) {
+    return { isMember: false, status: 'unknown', error: 'Missing bot token, chat identifier, or user ID.' };
+  }
   const url = `https://api.telegram.org/bot${cleanToken}/getChatMember?chat_id=${encodeURIComponent(
-    chatIdentifier
+    cleanChat
   )}&user_id=${encodeURIComponent(telegramUserId)}`;
   const response = await fetch(url);
   const data = await response.json().catch(() => null);
@@ -817,6 +852,175 @@ async function checkTelegramChatMembership(botToken, chatIdentifier, telegramUse
   return { isMember, status, error: null };
 }
 
+// Short-lived in-memory cache for live Force-Join verification (0 D1 reads; bypassed on forceFresh or non-member)
+const FORCE_JOIN_LIVE_CACHE = new Map();
+const FORCE_JOIN_VERIFIED_TTL_MS = 30000;
+
+function invalidateForceJoinCache(telegramUserId = null) {
+  if (!telegramUserId) {
+    FORCE_JOIN_LIVE_CACHE.clear();
+    return;
+  }
+  const prefix = `${String(telegramUserId)}:`;
+  for (const k of FORCE_JOIN_LIVE_CACHE.keys()) {
+    if (k.startsWith(prefix)) FORCE_JOIN_LIVE_CACHE.delete(k);
+  }
+}
+
+function buildForceJoinInlineKeyboard(channels = [], includeVerifyButton = true) {
+  const rows = [];
+  for (const ch of channels || []) {
+    if (!ch?.inviteUrl) continue;
+    const displayLabel = ch.label || ch.chatId || 'Official Channel';
+    rows.push([{ text: `📢 Join ${displayLabel}`, url: ch.inviteUrl, style: 'primary' }]);
+  }
+  if (includeVerifyButton) {
+    rows.push([{ text: '✅ I Have Joined — Verify Now', callback_data: 'cb:verify_force_join', style: 'success' }]);
+  }
+  return rows;
+}
+
+/**
+ * Strictly verifies ongoing membership across ALL active force-join channels/groups via Telegram getChatMember.
+ * - Zero extra D1 reads on routine checks; only writes to D1 `users` when verification flags actually flip (1->0 or 0->1).
+ * - If a user leaves ANY required channel/group after /start, immediately revokes access and requires rejoin.
+ */
+async function verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh = false } = {}) {
+  const activeChannels = Array.isArray(config?.activeForceJoinChannels)
+    ? config.activeForceJoinChannels
+    : normalizeForceJoinChannels(config).filter((ch) => ch.enabled !== false && ch.chatId && ch.inviteUrl);
+
+  if (activeChannels.length === 0) {
+    return { ok: true, verified: true, channels: [], missing: [] };
+  }
+
+  const botToken = String(env?.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!botToken) {
+    // If bot token is not present (e.g. isolated test), fall back to stored flags
+    const storedOk = Boolean(user?.discussion_group_verified && user?.updates_channel_verified);
+    return {
+      ok: storedOk,
+      verified: storedOk,
+      channels: activeChannels.map((ch) => ({ ...ch, isMember: storedOk, status: storedOk ? 'member' : 'unknown' })),
+      missing: storedOk ? [] : activeChannels,
+    };
+  }
+
+  const channelsSig = activeChannels.map((ch) => ch.chatId.toLowerCase()).join('|');
+  const cacheKey = `${String(user.telegram_id)}:${channelsSig}`;
+  const nowMs = Date.now();
+
+  if (!forceFresh) {
+    const cached = FORCE_JOIN_LIVE_CACHE.get(cacheKey);
+    if (cached && cached.verified && nowMs - cached.ts < FORCE_JOIN_VERIFIED_TTL_MS) {
+      return cached.result;
+    }
+  }
+
+  const checks = await Promise.all(
+    activeChannels.map(async (ch) => {
+      try {
+        const res = await checkTelegramChatMembership(botToken, ch.chatId, user.telegram_id);
+        return {
+          ...ch,
+          isMember: Boolean(res.isMember),
+          status: res.status || 'unknown',
+          error: res.error || null,
+        };
+      } catch (err) {
+        return {
+          ...ch,
+          isMember: false,
+          status: 'unknown',
+          error: err?.message || 'Telegram check failed',
+        };
+      }
+    })
+  );
+
+  const missing = checks.filter((c) => !c.isMember);
+  const allJoined = missing.length === 0;
+  const nowIso = new Date().toISOString();
+
+  if (allJoined) {
+    // Only write to D1 if DB flags were not already 1 (0 D1 writes on subsequent verified actions!)
+    if (
+      Number(user.discussion_group_verified) !== 1 ||
+      Number(user.updates_channel_verified) !== 1 ||
+      Number(user.channel_verified) !== 1
+    ) {
+      await d1
+        .prepare(
+          `UPDATE users
+           SET discussion_group_verified = 1,
+               updates_channel_verified = 1,
+               channel_verified = 1,
+               channel_verified_at = ?,
+               funnel_stage = CASE WHEN funnel_stage = 'BOT_STARTED' THEN 'FORCE_JOIN_VERIFIED' ELSE funnel_stage END,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .bind(nowIso, nowIso, user.id)
+        .run()
+        .catch(() => null);
+    }
+    user.discussion_group_verified = 1;
+    user.updates_channel_verified = 1;
+    user.channel_verified = 1;
+
+    const result = { ok: true, verified: true, channels: checks, missing: [] };
+    FORCE_JOIN_LIVE_CACHE.set(cacheKey, { verified: true, ts: nowMs, result });
+    if (FORCE_JOIN_LIVE_CACHE.size > 3000) {
+      for (const [k, v] of FORCE_JOIN_LIVE_CACHE.entries()) {
+        if (nowMs - v.ts > FORCE_JOIN_VERIFIED_TTL_MS * 2) FORCE_JOIN_LIVE_CACHE.delete(k);
+      }
+    }
+    return result;
+  }
+
+  // User left or never joined at least one required channel/group -> revoke immediately
+  invalidateForceJoinCache(user.telegram_id);
+  if (
+    Number(user.discussion_group_verified) === 1 ||
+    Number(user.updates_channel_verified) === 1 ||
+    Number(user.channel_verified) === 1
+  ) {
+    await d1
+      .prepare(
+        `UPDATE users
+         SET discussion_group_verified = 0,
+             updates_channel_verified = 0,
+             channel_verified = 0,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .bind(nowIso, user.id)
+      .run()
+      .catch(() => null);
+  }
+  user.discussion_group_verified = 0;
+  user.updates_channel_verified = 0;
+  user.channel_verified = 0;
+
+  return { ok: false, verified: false, channels: checks, missing };
+}
+
+function resolveTaskTargetTelegramChat(task) {
+  if (!task) return '';
+  const direct =
+    extractTelegramChatIdFromInput(task.target_channel_username) ||
+    extractTelegramChatIdFromInput(task.telegram_target_chat_id) ||
+    extractTelegramChatIdFromInput(task.target_url);
+  if (direct) return direct;
+
+  const steps = normalizeTaskSteps(task.instructions_steps_json || task.description_steps_json);
+  for (const st of steps) {
+    const fromStep = extractTelegramChatIdFromInput(st.linkUrl);
+    if (fromStep) return fromStep;
+  }
+  return '';
+}
+
 function stripTelegramMarkdownFormatting(text) {
   return String(text || '').replace(/[*_`]/g, '');
 }
@@ -824,16 +1028,26 @@ function stripTelegramMarkdownFormatting(text) {
 async function sendTelegramApiMessage(botToken, payload) {
   const cleanToken = String(botToken || '').trim();
   if (!cleanToken) return null;
+  // HARD SAFETY GUARD: Never send a bottom reply keyboard (`reply_markup.keyboard`) into any group/supergroup/channel
+  const safePayload = { ...payload };
+  if (
+    String(safePayload.chat_id || '').startsWith('-') &&
+    safePayload.reply_markup &&
+    Array.isArray(safePayload.reply_markup.keyboard)
+  ) {
+    const { keyboard: _strippedKb, ...restMarkup } = safePayload.reply_markup;
+    safePayload.reply_markup = Object.keys(restMarkup).length > 0 ? restMarkup : undefined;
+  }
   const res = await fetch(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(safePayload),
   });
   const json = await res.json().catch(() => null);
-  if ((!res.ok || !json?.ok) && payload?.parse_mode) {
+  if ((!res.ok || !json?.ok) && safePayload?.parse_mode) {
     const fallbackPayload = {
-      ...payload,
-      text: stripTelegramMarkdownFormatting(payload.text),
+      ...safePayload,
+      text: stripTelegramMarkdownFormatting(safePayload.text),
     };
     delete fallbackPayload.parse_mode;
     const retryRes = await fetch(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
@@ -1372,13 +1586,66 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
     else if (currentState.mode === 'AWAITING_SETTING_UPDATE') {
       const val = incomingCaptionOrText.trim();
       const field = currentState.field;
-      const curCfg = await getD1PlatformConfig(d1, env);
-      if (field === 'mandatoryUpdatesChannel') {
-        curCfg.mandatoryUpdatesChannel = val.startsWith('@') ? val : `@${val}`;
-        curCfg.updatesChannelUrl = `https://t.me/${curCfg.mandatoryUpdatesChannel.replace(/^@/, '')}`;
+      const curCfg = await getD1PlatformConfig(d1, env, true);
+      const currentList = normalizeForceJoinChannels(curCfg);
+
+      if (field === 'addForceJoinChannel') {
+        // Supports: "@ChannelName" OR "@ChannelName | https://t.me/ChannelName | Label" OR "-1001234567890 | https://t.me/+invite | Label"
+        const parts = val.split('|').map((p) => p.trim()).filter(Boolean);
+        const chatId = extractTelegramChatIdFromInput(parts[0] || val);
+        const inviteUrl = normalizeTelegramInviteUrl(parts[1] || (chatId.startsWith('@') ? `https://t.me/${chatId.slice(1)}` : ''), chatId);
+        const label = parts[2] || (chatId.startsWith('@') ? chatId : 'Official Channel');
+        if (!chatId || !inviteUrl) {
+          await sendTelegramApiMessage(botToken, {
+            chat_id: chatId,
+            parse_mode: 'Markdown',
+            text:
+              `⚠️ *Invalid Channel Format*\n\nSend either:\n` +
+              `• Public channel/group: \`@YourChannel\`\n` +
+              `• Private channel/group: \`-1001234567890 | https://t.me/+InviteLink | Channel Name\``,
+            reply_markup: {
+              inline_keyboard: [[{ text: '❌ Cancel', callback_data: 'cb:adm:settings', style: 'danger' }]],
+            },
+          });
+          return true;
+        }
+        const filtered = currentList.filter((ch) => ch.chatId.toLowerCase() !== chatId.toLowerCase());
+        filtered.push({
+          id: `fj_${crypto.randomBytes(4).toString('hex')}`,
+          label,
+          chatId,
+          inviteUrl,
+          enabled: true,
+        });
+        curCfg.forceJoinChannels = filtered;
+      } else if (field === 'mandatoryUpdatesChannel') {
+        const cleanChat = extractTelegramChatIdFromInput(val);
+        curCfg.mandatoryUpdatesChannel = cleanChat;
+        curCfg.updatesChannelUrl = cleanChat ? normalizeTelegramInviteUrl(val, cleanChat) : '';
+        const withoutOld = currentList.filter((ch) => ch.id !== 'fj_updates_channel');
+        if (cleanChat && curCfg.updatesChannelUrl) {
+          withoutOld.unshift({
+            id: 'fj_updates_channel',
+            label: 'Official Updates Channel',
+            chatId: cleanChat,
+            inviteUrl: curCfg.updatesChannelUrl,
+            enabled: true,
+          });
+        }
+        curCfg.forceJoinChannels = withoutOld;
       } else if (field === 'mandatoryDiscussionGroup') {
-        curCfg.mandatoryDiscussionGroup = val.startsWith('@') ? val : `@${val}`;
-        curCfg.supportGroupUrl = `https://t.me/${curCfg.mandatoryDiscussionGroup.replace(/^@/, '')}`;
+        const cleanChat = extractTelegramChatIdFromInput(val) || '@Cashvibehelp';
+        curCfg.mandatoryDiscussionGroup = cleanChat;
+        curCfg.supportGroupUrl = normalizeTelegramInviteUrl(val, cleanChat) || OFFICIAL_TELEGRAM_LINKS.supportLink;
+        const withoutOld = currentList.filter((ch) => ch.id !== 'fj_support_group');
+        withoutOld.push({
+          id: 'fj_support_group',
+          label: 'Official Support Group',
+          chatId: cleanChat,
+          inviteUrl: curCfg.supportGroupUrl,
+          enabled: true,
+        });
+        curCfg.forceJoinChannels = withoutOld;
       } else if (field === 'minWithdrawalRupees') {
         const r = Math.max(10, Number(val.replace(/[^\d.]/g, '')) || 100);
         curCfg.minWithdrawalPaise = Math.round(r * 100);
@@ -1391,6 +1658,8 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
         .prepare(`UPDATE system_settings SET setting_value_json = ?, updated_at = ? WHERE setting_key = 'platform_config'`)
         .bind(JSON.stringify(curCfg), nowIso)
         .run();
+      invalidateD1ConfigCache();
+      invalidateForceJoinCache();
       await setD1AdminBotState(d1, user.telegram_id, null);
       await sendTelegramApiMessage(botToken, {
         chat_id: chatId,
@@ -2536,14 +2805,33 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
     actionKey = 'cb:adm:devices:1';
   }
 
+  if (actionKey.startsWith('cb:adm:fj_del:')) {
+    const targetFjId = actionKey.slice('cb:adm:fj_del:'.length);
+    const curCfg = await getD1PlatformConfig(d1, env, true);
+    const nextList = (curCfg.forceJoinChannels || []).filter((ch) => ch.id !== targetFjId);
+    curCfg.forceJoinChannels = nextList;
+    await d1
+      .prepare(`UPDATE system_settings SET setting_value_json = ?, updated_at = ? WHERE setting_key = 'platform_config'`)
+      .bind(JSON.stringify(curCfg), new Date().toISOString())
+      .run();
+    invalidateD1ConfigCache();
+    invalidateForceJoinCache();
+    if (cbId) await answerTelegramCallbackQuery(botToken, cbId, '🗑️ Force-join channel removed');
+    actionKey = 'cb:adm:settings';
+  }
+
   if (actionKey.startsWith('cb:adm:set_edit:')) {
     const field = actionKey.split(':')[3];
     await setD1AdminBotState(d1, user.telegram_id, { mode: 'AWAITING_SETTING_UPDATE', field });
     if (cbId) await answerTelegramCallbackQuery(botToken, cbId, `Enter new value for ${field}`);
+    const promptMsg =
+      field === 'addForceJoinChannel'
+        ? `➕ *Add Force-Join Channel / Group*\n\nMake sure the bot is an Admin in the channel/group first, then reply with:\n• Public: \`@YourChannel\`\n• Private: \`-1001234567890 | https://t.me/+InviteLink | Label\``
+        : `⚙️ *Update \`${field}\`*\n\nReply with the new value:`;
     await sendTelegramApiMessage(botToken, {
       chat_id: chatId,
       parse_mode: 'Markdown',
-      text: `⚙️ *Update \`${field}\`*\n\nReply with the new value:`,
+      text: promptMsg,
       reply_markup: {
         inline_keyboard: [[{ text: '❌ Cancel', callback_data: 'cb:adm:settings', style: 'danger' }]],
       },
@@ -2552,7 +2840,15 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
   }
 
   if (actionKey === 'cb:adm:settings') {
-    const curCfg = await getD1PlatformConfig(d1, env);
+    const curCfg = await getD1PlatformConfig(d1, env, true);
+    const fjList = curCfg.forceJoinChannels || [];
+    const fjLines =
+      fjList.length > 0
+        ? fjList.map((ch, idx) => `${idx + 1}. *${ch.label}* (\`${ch.chatId}\`) — ${ch.enabled !== false ? '✅ Active' : '⏸️ Paused'}`).join('\n')
+        : '_No force-join channels configured._';
+    const delButtons = fjList.slice(0, 4).map((ch) => [
+      { text: `🗑️ Remove ${ch.chatId}`, callback_data: `cb:adm:fj_del:${ch.id}`, style: 'danger' },
+    ]);
     if (cbId) await answerTelegramCallbackQuery(botToken, cbId, 'Force Channels & Reward Settings');
     await sendTelegramApiMessage(botToken, {
       chat_id: chatId,
@@ -2560,21 +2856,18 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
       text:
         `⚙️ *Force-Join Channels & Platform Settings (D1)*\n` +
         `━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `• *Mandatory Updates Channel*: \`${curCfg.mandatoryUpdatesChannel || '@cashvibeUpdates'}\`\n` +
-        `• *Mandatory Support Group*: \`${curCfg.mandatoryDiscussionGroup || '@Cashvibehelp'}\`\n` +
+        `*Active Force-Join Destinations (Ongoing Check)*:\n${fjLines}\n\n` +
         `• *Minimum Withdrawal*: \`${formatPaise(curCfg.minWithdrawalPaise || 10000)}\`\n` +
         `• *Referral Reward*: \`${formatPaise(curCfg.referralRewardPaise || 500)}\`\n` +
         `• *Min Referrals for Withdrawal*: *${curCfg.minReferralsForWithdrawal || 2}*\n\n` +
         `Tap any button below to update directly in D1:`,
       reply_markup: {
         inline_keyboard: [
+          [{ text: '➕ Add Force-Join Channel / Group', callback_data: 'cb:adm:set_edit:addForceJoinChannel', style: 'success' }],
+          ...delButtons,
           [
-            { text: '📢 Edit Updates Channel', callback_data: 'cb:adm:set_edit:mandatoryUpdatesChannel', style: 'primary' },
-            { text: '💬 Edit Support Group', callback_data: 'cb:adm:set_edit:mandatoryDiscussionGroup', style: 'primary' },
-          ],
-          [
-            { text: '💸 Edit Min Withdrawal (₹)', callback_data: 'cb:adm:set_edit:minWithdrawalRupees', style: 'success' },
-            { text: '👥 Edit Referral Reward (₹)', callback_data: 'cb:adm:set_edit:referralRewardRupees', style: 'success' },
+            { text: '💸 Edit Min Withdrawal (₹)', callback_data: 'cb:adm:set_edit:minWithdrawalRupees', style: 'primary' },
+            { text: '👥 Edit Referral Reward (₹)', callback_data: 'cb:adm:set_edit:referralRewardRupees', style: 'primary' },
           ],
           [
             { text: '🛡️ Device Security Queue', callback_data: 'cb:adm:devices:1', style: 'primary' },
@@ -2640,14 +2933,16 @@ async function handleD1AdminBotAction({ d1, env, botToken, chatId, user, adminCh
 
     if (cbId) await answerTelegramCallbackQuery(botToken, cbId, '🛡️ Device Security & Force Channels');
 
+    const activeFjSummary =
+      (config.activeForceJoinChannels || []).map((ch) => `\`${ch.chatId}\``).join(', ') || '_None configured_';
+
     await sendTelegramApiMessage(botToken, {
       chat_id: chatId,
       parse_mode: 'Markdown',
       text:
         `🛡️ *Device Verification & Force-Join Channels*\n` +
         `━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `• *Mandatory Channel*: \`${config.mandatoryUpdatesChannel || '@cashvibeUpdates'}\`\n` +
-        `• *Mandatory Support Group*: \`${config.mandatoryDiscussionGroup || '@Cashvibehelp'}\`\n` +
+        `• *Active Force-Join Channels*: ${activeFjSummary}\n` +
         `• *Pending Device Rebind Requests*: *${dcrs.length}*\n\n` +
         `*Restricted / Unverified Accounts*:\n` +
         (flaggedLines.length > 0 ? flaggedLines.join('\n') : '_All active user devices are verified!_'),
@@ -2732,6 +3027,45 @@ async function handleD1TelegramWebhook(request, env, d1) {
     if (update.callback_query?.id && botToken) {
       await answerTelegramCallbackQuery(botToken, update.callback_query.id).catch(() => null);
     }
+    // Optional silent admin-only `/clearkeyboard` utility in groups: clears any lingering bottom reply keyboard
+    // with ZERO D1 reads and immediately deletes its temporary message so the group chat stays completely clean.
+    const groupText = String(update.message?.text || '').trim();
+    const senderId = String(update.message?.from?.id || '').trim();
+    if (
+      botToken &&
+      chatObj &&
+      (chatObj.type === 'group' || chatObj.type === 'supergroup') &&
+      /^\/clearkeyboard(?:@\w+)?$/i.test(groupText) &&
+      senderId
+    ) {
+      let isGroupAdmin = senderId === String(env?.SUPER_ADMIN_ID || SUPER_OWNER_TELEGRAM_ID);
+      if (!isGroupAdmin) {
+        const mem = await checkTelegramChatMembership(botToken, String(chatObj.id), senderId).catch(() => null);
+        isGroupAdmin = mem?.status === 'administrator' || mem?.status === 'creator';
+      }
+      if (isGroupAdmin) {
+        const sent = await sendTelegramApiMessage(botToken, {
+          chat_id: chatObj.id,
+          text: '✓',
+          disable_notification: true,
+          reply_markup: { remove_keyboard: true, selective: false },
+        }).catch(() => null);
+        if (sent?.result?.message_id) {
+          await fetch(`https://api.telegram.org/bot${botToken}/deleteMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_id: chatObj.id, message_id: sent.result.message_id }),
+          }).catch(() => null);
+        }
+        if (update.message?.message_id) {
+          await fetch(`https://api.telegram.org/bot${botToken}/deleteMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_id: chatObj.id, message_id: update.message.message_id }),
+          }).catch(() => null);
+        }
+      }
+    }
     return jsonResponse({ ok: true, ignoredNonPrivateChat: true, chatType: chatObj?.type || 'none' }, 200, request);
   }
 
@@ -2815,9 +3149,10 @@ async function handleD1TelegramWebhook(request, env, d1) {
     ? `${baseMiniAppLink}?startapp=${startAppToken}`
     : baseMiniAppLink;
 
-  const updatesChannel = config.mandatoryUpdatesChannel || '@cashvibeUpdates';
+  const activeForceJoinChannels = config.activeForceJoinChannels || [];
+  const updatesChannel = config.mandatoryUpdatesChannel || '';
   const supportGroup = config.mandatoryDiscussionGroup || '@Cashvibehelp';
-  const updatesChannelUrl = config.updatesChannelUrl || OFFICIAL_TELEGRAM_LINKS.channelLink;
+  const updatesChannelUrl = config.updatesChannelUrl || '';
   const supportGroupUrl = config.supportGroupUrl || OFFICIAL_TELEGRAM_LINKS.supportLink;
 
   // Route In-Bot Admin Panel commands, callbacks (`cb:adm:*`), admin reply keyboard buttons, or active admin wizard state
@@ -2869,39 +3204,24 @@ async function handleD1TelegramWebhook(request, env, d1) {
     return jsonResponse({ ok: true, handled: true, unauthorizedAdmin: true }, 200, request);
   }
 
-  // Handle Force-Join Verification Callback
+  // Handle Force-Join Verification Callback (always performs live getChatMember across all active force-join channels)
   if (rawText === 'cb:verify_force_join' || rawText === '✅ Verify Force Join') {
-    const [chCheck, grpCheck] = await Promise.all([
-      checkTelegramChatMembership(botToken, updatesChannel, user.telegram_id),
-      checkTelegramChatMembership(botToken, supportGroup, user.telegram_id),
-    ]);
+    const fjCheck = await verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh: true });
 
-    if (chCheck.isMember && grpCheck.isMember) {
-      const nowIso = new Date().toISOString();
-      await d1
-        .prepare(
-          `UPDATE users
-           SET updates_channel_verified = 1,
-               discussion_group_verified = 1,
-               channel_verified = 1,
-               channel_verified_at = ?,
-               funnel_stage = CASE WHEN funnel_stage = 'BOT_STARTED' THEN 'FORCE_JOIN_VERIFIED' ELSE funnel_stage END,
-               updated_at = ?
-           WHERE id = ?`
-        )
-        .bind(nowIso, nowIso, user.id)
-        .run();
-
+    if (fjCheck.verified) {
       if (update.callback_query?.id) {
-        await answerTelegramCallbackQuery(botToken, update.callback_query.id, '✅ Both channels verified!');
+        await answerTelegramCallbackQuery(botToken, update.callback_query.id, '✅ Community membership verified!');
       }
+
+      const verifiedNames =
+        activeForceJoinChannels.map((ch) => `*${ch.label}* (${ch.chatId})`).join(' and ') || 'our official community';
 
       await sendTelegramApiMessage(botToken, {
         chat_id: chatId,
         parse_mode: 'Markdown',
         text:
           `✅ *Community Verification Complete!*\n\n` +
-          `Both *${updatesChannel}* and *${supportGroup}* are verified for your account.\n\n` +
+          `Your active membership in ${verifiedNames} is verified.\n\n` +
           `• 💰 *Available Balance*: \`${formatPaise(wallet?.available_paise)}\`\n` +
           `• 🛡️ *Device Security*: ${user.device_verified ? '✅ Verified Primary Device' : '⚠️ Verify on First App Open'}\n\n` +
           `Tap below to launch the CashVibe Mini App:`,
@@ -2913,18 +3233,16 @@ async function handleD1TelegramWebhook(request, env, d1) {
       });
       return jsonResponse({ ok: true, handled: true, forceJoinVerified: true }, 200, request);
     } else {
-      const missingList = [
-        !chCheck.isMember ? `• Official Updates Channel (${updatesChannel})` : null,
-        !grpCheck.isMember ? `• Official Support Group (${supportGroup})` : null,
-      ]
-        .filter(Boolean)
+      const missingList = fjCheck.missing
+        .map((ch) => `• ${ch.label} (${ch.chatId})`)
         .join('\n');
 
       if (update.callback_query?.id) {
         await answerTelegramCallbackQuery(
           botToken,
           update.callback_query.id,
-          '⚠️ Please join both channels first, then tap Verify again.'
+          '⚠️ Please join all required channels/groups first, then tap Verify again.',
+          true
         );
       }
 
@@ -2932,13 +3250,9 @@ async function handleD1TelegramWebhook(request, env, d1) {
         chat_id: chatId,
         parse_mode: 'Markdown',
         text:
-          `⚠️ *Verification Incomplete*\n\nWe could not confirm your membership in:\n${missingList}\n\nPlease join both channels using the buttons below and tap *Verify Now* again:`,
+          `⚠️ *Verification Incomplete*\n\nWe could not confirm your membership in:\n${missingList}\n\nPlease join using the button(s) below and tap *Verify Now* again:`,
         reply_markup: {
-          inline_keyboard: [
-            [{ text: `📢 Join ${updatesChannel}`, url: updatesChannelUrl, style: 'primary' }],
-            [{ text: `💬 Join ${supportGroup}`, url: supportGroupUrl, style: 'primary' }],
-            [{ text: '✅ I Have Joined Both — Verify Now', callback_data: 'cb:verify_force_join', style: 'success' }],
-          ],
+          inline_keyboard: buildForceJoinInlineKeyboard(fjCheck.missing, true),
         },
       });
       return jsonResponse({ ok: true, handled: true, forceJoinVerified: false }, 200, request);
@@ -2961,6 +3275,35 @@ async function handleD1TelegramWebhook(request, env, d1) {
     cmd = '/rules';
   } else if (rawText.includes('Support & Help') || rawText.includes('Support Group') || rawText === '💬') {
     cmd = '/support';
+  }
+
+  // STRICT ONGOING FORCE-JOIN ENFORCEMENT (Not just once at /start):
+  // Re-verify active force-join membership live on every active user command (cached 30s, fresh on /start & /bonus).
+  // If the user left a required channel/group, block the action immediately and require rejoin!
+  let liveForceJoin = { verified: true, channels: activeForceJoinChannels, missing: [] };
+  if (!adminCheck.isAdmin && activeForceJoinChannels.length > 0 && cmd !== '/support') {
+    const mustCheckFresh = cmd === '/start' || cmd === '/bonus' || cmd === '/checkin' || cmd === '/open_app' || cmd === '/app';
+    liveForceJoin = await verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh: mustCheckFresh });
+    if (!liveForceJoin.verified && cmd !== '/start') {
+      const missingText = liveForceJoin.missing
+        .map((ch) => `• *${ch.label}* (${ch.chatId})`)
+        .join('\n');
+      if (botToken) {
+        await sendTelegramApiMessage(botToken, {
+          chat_id: chatId,
+          parse_mode: 'Markdown',
+          text:
+            `🔒 *Mandatory Community Membership Required*\n\n` +
+            `You must remain a member of our required Telegram community to use CashVibe features and claim rewards.\n\n` +
+            `*Missing Membership*:\n${missingText}\n\n` +
+            `Please join below and tap *Verify Now* to unlock your account immediately:`,
+          reply_markup: {
+            inline_keyboard: buildForceJoinInlineKeyboard(liveForceJoin.missing, true),
+          },
+        });
+      }
+      return jsonResponse({ ok: true, handled: true, forceJoinBlocked: true, command: cmd }, 200, request);
+    }
   }
 
   // Only query withdrawal eligibility when the command actually displays referral/withdrawal eligibility
@@ -3189,21 +3532,30 @@ async function handleD1TelegramWebhook(request, env, d1) {
       [{ text: '🚀 Open CashVibe Mini App', url: authenticatedMiniAppLink, style: 'success' }],
     ];
   } else if (cmd === '/support') {
+    const communityLines =
+      activeForceJoinChannels.length > 0
+        ? activeForceJoinChannels.map((ch) => `• *${ch.label}*: ${ch.chatId}`).join('\n')
+        : `• *Official Support Group*: ${supportGroup}`;
     responseText =
       `💬 *CashVibe Official Support & Community*\n\n` +
       `Need help with task verification, device replacement requests, or UPI payouts?\n\n` +
-      `• *Official Support Group*: ${supportGroup}\n` +
-      `• *Official Updates Channel*: ${updatesChannel}\n` +
+      `${communityLines}\n` +
       `• *Direct Mini App*: ${baseMiniAppLink}`;
     inlineKeyboardRows = [
-      [{ text: `💬 Join Support Group (${supportGroup})`, url: supportGroupUrl, style: 'danger' }],
-      [{ text: `📢 Join Updates Channel (${updatesChannel})`, url: updatesChannelUrl, style: 'primary' }],
+      ...activeForceJoinChannels.map((ch) => [{ text: `💬 Open ${ch.label}`, url: ch.inviteUrl, style: 'primary' }]),
+      ...(activeForceJoinChannels.length === 0
+        ? [[{ text: `💬 Join Support Group (${supportGroup})`, url: supportGroupUrl, style: 'danger' }]]
+        : []),
       [{ text: '🚀 Launch CashVibe Mini App', url: authenticatedMiniAppLink, style: 'success' }],
     ];
   } else {
-    // /start or default greeting: send a clean single response without extra button spam
+    // /start or default greeting: uses LIVE force-join verification status
     shouldDockPersistentKeyboard = rawText.startsWith('/start') || !rawText;
-    const isChannelVerified = Boolean(user.discussion_group_verified && user.updates_channel_verified);
+    const isChannelVerified = adminCheck.isAdmin || liveForceJoin.verified;
+    const missingSummary =
+      liveForceJoin.missing.map((ch) => `*${ch.label}* (${ch.chatId})`).join(' and ') ||
+      activeForceJoinChannels.map((ch) => `*${ch.label}* (${ch.chatId})`).join(' and ');
+
     responseText =
       `✨ *Welcome to CashVibe, ${user.first_name}!*\n\n` +
       `Earn real UPI cash by completing verified tasks, daily check-ins, spin wheels, scratch cards, and referrals!\n\n` +
@@ -3213,7 +3565,7 @@ async function handleD1TelegramWebhook(request, env, d1) {
       `• 🛡️ *Device Security*: ${user.device_verified ? '✅ Verified Primary Device' : '⚠️ Verify on First App Open'}\n\n` +
       (isChannelVerified
         ? `Tap below to launch the CashVibe Mini App:`
-        : `⚠️ *Step 1*: Join our mandatory Updates Channel (${updatesChannel}) and Support Group (${supportGroup}), then tap *Verify Now* or open the Mini App below:`);
+        : `⚠️ *Step 1*: Join ${missingSummary}, then tap *Verify Now* to unlock CashVibe:`);
 
     inlineKeyboardRows = isChannelVerified
       ? [
@@ -3223,10 +3575,8 @@ async function handleD1TelegramWebhook(request, env, d1) {
             : []),
         ]
       : [
+          ...buildForceJoinInlineKeyboard(liveForceJoin.missing.length > 0 ? liveForceJoin.missing : activeForceJoinChannels, true),
           [{ text: '🚀 Launch CashVibe Mini App', url: authenticatedMiniAppLink, style: 'success' }],
-          [{ text: `📢 Join ${updatesChannel}`, url: updatesChannelUrl, style: 'primary' }],
-          [{ text: `💬 Join ${supportGroup}`, url: supportGroupUrl, style: 'primary' }],
-          [{ text: '✅ I Have Joined Both — Verify Now', callback_data: 'cb:verify_force_join', style: 'success' }],
           ...(adminCheck.isAdmin
             ? [[{ text: '🛡️ Open In-Bot Admin Control Panel', callback_data: 'cb:adm:home', style: 'danger' }]]
             : []),
@@ -3734,7 +4084,7 @@ async function writeD1DeviceSecurityLog(
 // ============================================================================
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: getCorsHeaders(request) });
     }
@@ -3858,8 +4208,11 @@ export default {
         }
 
         const config = await getD1PlatformConfig(d1, env);
-        const wallet = await ensureAndReconcileD1UserWallet(d1, user.id);
-        const withdrawalEligibility = await getD1WithdrawalEligibility(d1, user.id, config);
+        const [wallet, withdrawalEligibility, forceJoinStatus] = await Promise.all([
+          ensureAndReconcileD1UserWallet(d1, user.id),
+          getD1WithdrawalEligibility(d1, user.id, config),
+          verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh: true }),
+        ]);
         const todayKey = getTodayIstString();
 
         const [
@@ -4241,6 +4594,7 @@ export default {
             user,
             wallet,
             config,
+            forceJoinStatus,
             withdrawalEligibility,
             tasks,
             withdrawals,
@@ -4283,7 +4637,7 @@ export default {
       }
 
       // ----------------------------------------------------------------------
-      // 5. FORCE-JOIN VERIFICATION ENDPOINT
+      // 5. FORCE-JOIN VERIFICATION ENDPOINT (STRICT LIVE CHECK ACROSS ALL ACTIVE CHANNELS)
       // ----------------------------------------------------------------------
       if (path === '/api/v1/auth/verify-force-join' && method === 'POST') {
         const user = await resolveD1MiniAppUser(request, env, d1);
@@ -4291,25 +4645,20 @@ export default {
           return jsonResponse({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized session.' } }, 401, request);
         }
 
-        const botToken = String(env.TELEGRAM_BOT_TOKEN || '').trim();
         const config = await getD1PlatformConfig(d1, env);
-        const updatesChannel = config.mandatoryUpdatesChannel || '@cashvibeUpdates';
-        const supportGroup = config.mandatoryDiscussionGroup || '@Cashvibehelp';
+        const fjCheck = await verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh: true });
 
-        const [chCheck, grpCheck] = await Promise.all([
-          checkTelegramChatMembership(botToken, updatesChannel, user.telegram_id),
-          checkTelegramChatMembership(botToken, supportGroup, user.telegram_id),
-        ]);
-
-        if (!chCheck.isMember || !grpCheck.isMember) {
+        if (!fjCheck.verified) {
+          const missingNames = fjCheck.missing.map((c) => `${c.label} (${c.chatId})`).join(', ');
           return jsonResponse(
             {
               ok: false,
+              forceJoinStatus: fjCheck,
               error: {
                 code: 'FORCE_JOIN_INCOMPLETE',
-                message: `Please join both ${updatesChannel} and ${supportGroup} in Telegram first, then tap Verify again.`,
-                updatesChannelJoined: chCheck.isMember,
-                discussionGroupJoined: grpCheck.isMember,
+                message: `Please join ${missingNames || 'all required CashVibe channels'} in Telegram first, then tap Verify again.`,
+                missingChannels: fjCheck.missing,
+                channels: fjCheck.channels,
               },
             },
             403,
@@ -4317,25 +4666,11 @@ export default {
           );
         }
 
-        const nowIso = new Date().toISOString();
-        await d1
-          .prepare(
-            `UPDATE users
-             SET discussion_group_verified = 1,
-                 updates_channel_verified = 1,
-                 channel_verified = 1,
-                 channel_verified_at = ?,
-                 funnel_stage = CASE WHEN funnel_stage = 'BOT_STARTED' THEN 'FORCE_JOIN_VERIFIED' ELSE funnel_stage END,
-                 updated_at = ?
-             WHERE id = ?`
-          )
-          .bind(nowIso, nowIso, user.id)
-          .run();
-
         return jsonResponse(
           {
             ok: true,
-            message: 'Both official channels verified! Now verify your primary device to unlock all CashVibe rewards.',
+            forceJoinStatus: fjCheck,
+            message: 'Community membership verified! Now verify your primary device to unlock all CashVibe rewards.',
           },
           200,
           request
@@ -4640,6 +4975,23 @@ export default {
             request
           );
         }
+        const config = await getD1PlatformConfig(d1, env);
+        const fjCheck = await verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh: false });
+        if (!fjCheck.verified) {
+          const missingNames = fjCheck.missing.map((c) => `${c.label} (${c.chatId})`).join(', ');
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'FORCE_JOIN_REQUIRED',
+                message: `You must stay joined to ${missingNames} to access tasks. Please rejoin and verify.`,
+                missingChannels: fjCheck.missing,
+              },
+            },
+            403,
+            request
+          );
+        }
         const elig = checkD1UserEligibleForRewards(user);
         if (!elig.eligible) {
           return jsonResponse({ ok: false, error: { code: elig.code, message: elig.message } }, elig.status, request);
@@ -4675,6 +5027,23 @@ export default {
             request
           );
         }
+        const config = await getD1PlatformConfig(d1, env);
+        const fjCheck = await verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh: true });
+        if (!fjCheck.verified) {
+          const missingNames = fjCheck.missing.map((c) => `${c.label} (${c.chatId})`).join(', ');
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'FORCE_JOIN_REQUIRED',
+                message: `Please rejoin ${missingNames} and verify membership before claiming rewards.`,
+                missingChannels: fjCheck.missing,
+              },
+            },
+            403,
+            request
+          );
+        }
         const elig = checkD1UserEligibleForRewards(user);
         if (!elig.eligible) {
           return jsonResponse({ ok: false, error: { code: elig.code, message: elig.message } }, elig.status, request);
@@ -4701,17 +5070,85 @@ export default {
           );
         }
 
-        // If task has a target Telegram channel, verify membership via Bot API
-        const targetChannel = task.target_channel_username || task.telegram_target_chat_id;
-        if (targetChannel && env.TELEGRAM_BOT_TOKEN) {
-          const check = await checkTelegramChatMembership(env.TELEGRAM_BOT_TOKEN, targetChannel, user.telegram_id);
-          if (!check.isMember) {
+        // STRICT SERVER-SIDE TELEGRAM JOIN VERIFICATION:
+        // Never allow claiming a Telegram Join task without live getChatMember returning member/administrator/creator.
+        // Also block calling /verify-auto on tasks that require manual proof upload.
+        const verType = String(task.verification_type || '').toUpperCase();
+        const verMode = String(task.verification_mode || '').toUpperCase();
+        const proofReq = String(task.proof_requirement || 'PHOTO').toUpperCase();
+        const isTelegramJoinTask =
+          String(task.category || '').toUpperCase() === 'TELEGRAM_JOIN' ||
+          verType === 'AUTO_TELEGRAM_JOIN' ||
+          verType === 'TELEGRAM_CHAT_MEMBER' ||
+          verMode === 'AUTO_TELEGRAM_JOIN';
+        const isTimerTask = verType === 'AUTO_TIMER_CHECK';
+
+        if (!isTelegramJoinTask && !isTimerTask && proofReq !== 'NONE') {
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'MANUAL_PROOF_REQUIRED',
+                message: 'This task requires uploading screenshot or video proof for admin review.',
+              },
+            },
+            400,
+            request
+          );
+        }
+
+        if (isTelegramJoinTask) {
+          const targetChannel = resolveTaskTargetTelegramChat(task);
+          if (!targetChannel) {
             return jsonResponse(
               {
                 ok: false,
                 error: {
-                  code: 'CHANNEL_NOT_JOINED',
-                  message: `Please join ${targetChannel} first, then tap Verify again.`,
+                  code: 'TARGET_CHANNEL_NOT_CONFIGURED',
+                  message:
+                    'This Telegram Join task cannot be auto-verified because no target @channel or chat ID is configured. Please contact support.',
+                },
+              },
+              400,
+              request
+            );
+          }
+
+          const botToken = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+          if (!botToken) {
+            return jsonResponse(
+              {
+                ok: false,
+                error: {
+                  code: 'TELEGRAM_VERIFICATION_UNAVAILABLE',
+                  message: 'Telegram membership verification is currently unavailable. Please try again shortly.',
+                },
+              },
+              503,
+              request
+            );
+          }
+
+          const check = await checkTelegramChatMembership(botToken, targetChannel, user.telegram_id);
+          const strictValidStatus =
+            check.status === 'member' || check.status === 'administrator' || check.status === 'creator';
+
+          if (!check.isMember || !strictValidStatus) {
+            const errHint = String(check.error || '').toLowerCase();
+            const isBotConfigIssue =
+              errHint.includes('chat not found') ||
+              errHint.includes('member list is inaccessible') ||
+              errHint.includes('not enough rights');
+            return jsonResponse(
+              {
+                ok: false,
+                error: {
+                  code: isBotConfigIssue ? 'CHANNEL_VERIFICATION_FAILED' : 'CHANNEL_NOT_JOINED',
+                  message: isBotConfigIssue
+                    ? `Could not verify membership in ${targetChannel} right now. Ensure you joined the channel and our bot has admin access there.`
+                    : `You have not joined ${targetChannel} yet. Please join the channel/group first, then tap Verify & Claim again.`,
+                  targetChannel,
+                  memberStatus: check.status,
                 },
               },
               400,
@@ -4910,6 +5347,106 @@ export default {
         );
       }
 
+      const stepMediaMatch = path.match(/^\/api\/v1\/public\/step-media\/([^/]+)$/);
+      if (stepMediaMatch && method === 'GET') {
+        const mediaId = decodeURIComponent(stepMediaMatch[1]).trim();
+        if (!/^[a-zA-Z0-9_-]{8,48}$/.test(mediaId)) {
+          return jsonResponse({ ok: false, error: { code: 'INVALID_MEDIA_ID', message: 'Invalid step media ID.' } }, 400, request);
+        }
+
+        // Edge Cache lookup first -> ZERO D1 row reads on all cached user views!
+        const edgeCache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
+        const cacheReq = new Request(url.toString(), { method: 'GET' });
+        if (edgeCache) {
+          const cachedResp = await edgeCache.match(cacheReq).catch(() => null);
+          if (cachedResp) {
+            const headers = new Headers(cachedResp.headers);
+            for (const [k, v] of Object.entries(getCorsHeaders(request))) {
+              headers.set(k, v);
+            }
+            return new Response(cachedResp.body, { status: cachedResp.status, headers });
+          }
+        }
+
+        // Single primary-key D1 read (1 row read on cache miss)
+        const settingRow = await d1
+          .prepare(`SELECT setting_value_json FROM system_settings WHERE setting_key = ?`)
+          .bind(`step_media:${mediaId}`)
+          .first();
+
+        if (!settingRow?.setting_value_json) {
+          return jsonResponse({ ok: false, error: { code: 'STEP_MEDIA_NOT_FOUND', message: 'Demo screenshot not found.' } }, 404, request);
+        }
+
+        let mediaMeta = null;
+        try {
+          mediaMeta = JSON.parse(settingRow.setting_value_json);
+        } catch {
+          mediaMeta = null;
+        }
+
+        if (!mediaMeta) {
+          return jsonResponse({ ok: false, error: { code: 'STEP_MEDIA_INVALID', message: 'Invalid step media metadata.' } }, 404, request);
+        }
+
+        const botToken = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+        let finalResp = null;
+
+        // 1. Stream from Telegram file_id if stored in Telegram channel
+        if (botToken && mediaMeta.telegramFileId) {
+          try {
+            const getFileRes = await fetch(
+              `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(mediaMeta.telegramFileId)}`
+            );
+            const getFileJson = await getFileRes.json().catch(() => null);
+            const filePath = getFileJson?.result?.file_path;
+            if (getFileRes.ok && getFileJson?.ok && filePath) {
+              const tgMediaRes = await fetch(`https://api.telegram.org/file/bot${botToken}/${filePath}`);
+              if (tgMediaRes.ok) {
+                const buf = await tgMediaRes.arrayBuffer();
+                const contentType = mediaMeta.mimeType || tgMediaRes.headers.get('content-type') || 'image/jpeg';
+                finalResp = new Response(buf, {
+                  status: 200,
+                  headers: {
+                    'Content-Type': contentType,
+                    'Cache-Control': 'public, max-age=31536000, immutable',
+                    ...getCorsHeaders(request),
+                  },
+                });
+              }
+            }
+          } catch {
+            // Fall through to inline dataUrl fallback if present
+          }
+        }
+
+        // 2. Direct binary decode from D1 stored dataUrl fallback
+        if (!finalResp && typeof mediaMeta.dataUrl === 'string' && mediaMeta.dataUrl.startsWith('data:image/')) {
+          const m = mediaMeta.dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/);
+          if (m) {
+            const buf = Buffer.from(m[2], 'base64');
+            finalResp = new Response(buf, {
+              status: 200,
+              headers: {
+                'Content-Type': m[1],
+                'Cache-Control': 'public, max-age=31536000, immutable',
+                ...getCorsHeaders(request),
+              },
+            });
+          }
+        }
+
+        if (!finalResp) {
+          return jsonResponse({ ok: false, error: { code: 'STEP_MEDIA_UNAVAILABLE', message: 'Step image could not be loaded.' } }, 404, request);
+        }
+
+        if (edgeCache) {
+          const putPromise = edgeCache.put(cacheReq, finalResp.clone()).catch(() => null);
+          if (ctx?.waitUntil) ctx.waitUntil(putPromise);
+        }
+        return finalResp;
+      }
+
       const taskSubmitProofMatch = path.match(/^\/api\/v1\/tasks\/([^/]+)\/submit-proof$/);
       if (taskSubmitProofMatch && method === 'POST') {
         const user = await resolveD1MiniAppUser(request, env, d1);
@@ -4917,6 +5454,23 @@ export default {
           return jsonResponse(
             { ok: false, error: { code: 'UNAUTHORIZED', message: 'Session expired. Please reopen CashVibe from Telegram.' } },
             401,
+            request
+          );
+        }
+        const configForFj = await getD1PlatformConfig(d1, env);
+        const fjCheck = await verifyLiveD1ForceJoin(d1, env, user, configForFj, { forceFresh: false });
+        if (!fjCheck.verified) {
+          const missingNames = fjCheck.missing.map((c) => `${c.label} (${c.chatId})`).join(', ');
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'FORCE_JOIN_REQUIRED',
+                message: `Please rejoin ${missingNames} and verify membership before submitting task proofs.`,
+                missingChannels: fjCheck.missing,
+              },
+            },
+            403,
             request
           );
         }
@@ -5227,12 +5781,28 @@ export default {
         if (!user) {
           return jsonResponse({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized session.' } }, 401, request);
         }
+        const config = await getD1PlatformConfig(d1, env);
+        const fjCheck = await verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh: true });
+        if (!fjCheck.verified) {
+          const missingNames = fjCheck.missing.map((c) => `${c.label} (${c.chatId})`).join(', ');
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'FORCE_JOIN_REQUIRED',
+                message: `Please rejoin ${missingNames} and verify membership before claiming your Daily Bonus.`,
+                missingChannels: fjCheck.missing,
+              },
+            },
+            403,
+            request
+          );
+        }
         const elig = checkD1UserEligibleForRewards(user);
         if (!elig.eligible) {
           return jsonResponse({ ok: false, error: { code: elig.code, message: elig.message } }, elig.status, request);
         }
 
-        const config = await getD1PlatformConfig(d1, env);
         const todayKey = getTodayIstString();
         const existing = await d1
           .prepare(
@@ -5338,12 +5908,28 @@ export default {
         if (!user) {
           return jsonResponse({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized session.' } }, 401, request);
         }
+        const config = await getD1PlatformConfig(d1, env);
+        const fjCheck = await verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh: true });
+        if (!fjCheck.verified) {
+          const missingNames = fjCheck.missing.map((c) => `${c.label} (${c.chatId})`).join(', ');
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'FORCE_JOIN_REQUIRED',
+                message: `Please rejoin ${missingNames} and verify membership to play the Daily Spin Wheel.`,
+                missingChannels: fjCheck.missing,
+              },
+            },
+            403,
+            request
+          );
+        }
         const elig = checkD1UserEligibleForRewards(user);
         if (!elig.eligible) {
           return jsonResponse({ ok: false, error: { code: elig.code, message: elig.message } }, elig.status, request);
         }
 
-        const config = await getD1PlatformConfig(d1, env);
         const dailySpinLimit = Number(config.dailySpinLimit ?? 2);
         const todayKey = getTodayIstString();
 
@@ -5448,12 +6034,28 @@ export default {
         if (!user) {
           return jsonResponse({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized session.' } }, 401, request);
         }
+        const config = await getD1PlatformConfig(d1, env);
+        const fjCheck = await verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh: true });
+        if (!fjCheck.verified) {
+          const missingNames = fjCheck.missing.map((c) => `${c.label} (${c.chatId})`).join(', ');
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'FORCE_JOIN_REQUIRED',
+                message: `Please rejoin ${missingNames} and verify membership to play Scratch Cards.`,
+                missingChannels: fjCheck.missing,
+              },
+            },
+            403,
+            request
+          );
+        }
         const elig = checkD1UserEligibleForRewards(user);
         if (!elig.eligible) {
           return jsonResponse({ ok: false, error: { code: elig.code, message: elig.message } }, elig.status, request);
         }
 
-        const config = await getD1PlatformConfig(d1, env);
         const dailyScratchLimit = Number(config.dailyScratchLimit ?? 2);
         const todayKey = getTodayIstString();
 
@@ -5556,6 +6158,23 @@ export default {
         if (!user) {
           return jsonResponse({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized session.' } }, 401, request);
         }
+        const config = await getD1PlatformConfig(d1, env);
+        const fjCheck = await verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh: true });
+        if (!fjCheck.verified) {
+          const missingNames = fjCheck.missing.map((c) => `${c.label} (${c.chatId})`).join(', ');
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'FORCE_JOIN_REQUIRED',
+                message: `Please rejoin ${missingNames} and verify membership to redeem gift codes.`,
+                missingChannels: fjCheck.missing,
+              },
+            },
+            403,
+            request
+          );
+        }
         const elig = checkD1UserEligibleForRewards(user);
         if (!elig.eligible) {
           return jsonResponse({ ok: false, error: { code: elig.code, message: elig.message } }, elig.status, request);
@@ -5643,6 +6262,23 @@ export default {
         if (!user) {
           return jsonResponse({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized session.' } }, 401, request);
         }
+        const config = await getD1PlatformConfig(d1, env);
+        const fjCheck = await verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh: true });
+        if (!fjCheck.verified) {
+          const missingNames = fjCheck.missing.map((c) => `${c.label} (${c.chatId})`).join(', ');
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'FORCE_JOIN_REQUIRED',
+                message: `Please rejoin ${missingNames} and verify membership to claim achievements.`,
+                missingChannels: fjCheck.missing,
+              },
+            },
+            403,
+            request
+          );
+        }
         const elig = checkD1UserEligibleForRewards(user);
         if (!elig.eligible) {
           return jsonResponse({ ok: false, error: { code: elig.code, message: elig.message } }, elig.status, request);
@@ -5715,12 +6351,28 @@ export default {
         if (!user) {
           return jsonResponse({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized session.' } }, 401, request);
         }
+        const config = await getD1PlatformConfig(d1, env);
+        const fjCheck = await verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh: true });
+        if (!fjCheck.verified) {
+          const missingNames = fjCheck.missing.map((c) => `${c.label} (${c.chatId})`).join(', ');
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'FORCE_JOIN_REQUIRED',
+                message: `Please rejoin ${missingNames} and verify membership before requesting a withdrawal.`,
+                missingChannels: fjCheck.missing,
+              },
+            },
+            403,
+            request
+          );
+        }
         const elig = checkD1UserEligibleForRewards(user);
         if (!elig.eligible) {
           return jsonResponse({ ok: false, error: { code: elig.code, message: elig.message } }, elig.status, request);
         }
 
-        const config = await getD1PlatformConfig(d1, env);
         const minWithdrawalPaise = Number(config.minWithdrawalPaise ?? 10000);
         const feePaise = Number(config.withdrawalFeePaise ?? 0);
 
@@ -7281,6 +7933,221 @@ export default {
         }
       }
 
+      if (path === '/api/v1/admin/media/step-image' && method === 'POST') {
+        const auth = await resolveD1AdminUser(request, d1, 'canManageTasks');
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, auth.error.status, request);
+        }
+
+        const body = await request.json().catch(() => ({}));
+        const dataUrl = String(body.dataUrl || '').trim();
+        const fileName = String(body.fileName || 'step-demo.jpg').trim().slice(0, 80);
+
+        const match = dataUrl.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
+        if (!match) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'INVALID_IMAGE_FORMAT',
+                message: 'Please select a valid JPEG, PNG, or WebP screenshot from your gallery.',
+              },
+            },
+            400,
+            request
+          );
+        }
+
+        const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+        const base64Payload = match[2].replace(/\s+/g, '');
+        const approxBytes = Math.floor((base64Payload.length * 3) / 4);
+        if (approxBytes > 950 * 1024) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'IMAGE_TOO_LARGE',
+                message: 'Image is too large after compression (max 950 KB). Please pick a smaller screenshot.',
+              },
+            },
+            400,
+            request
+          );
+        }
+
+        const mediaId = `sm_${crypto.randomBytes(8).toString('hex')}`;
+        const nowIso = new Date().toISOString();
+        const curConfig = await getD1PlatformConfig(d1, env);
+        const botToken = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+        const storageChannelId = String(env.PROOF_STORAGE_CHANNEL_ID || curConfig.proofChannelId || '').trim();
+
+        let telegramFileId = null;
+        let storageMode = 'D1_INLINE';
+
+        // Prefer lightweight Telegram file_id storage when a private media channel is configured
+        if (botToken && storageChannelId) {
+          try {
+            const binaryStr = atob(base64Payload);
+            const bytes = new Uint8Array(binaryStr.length);
+            for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
+            const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
+            const form = new FormData();
+            form.append('chat_id', storageChannelId);
+            form.append('disable_notification', 'true');
+            form.append('caption', `CashVibe Step Media • ${mediaId}`);
+            form.append('photo', new Blob([bytes], { type: mimeType }), `step_${mediaId}.${ext}`);
+
+            const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendPhoto`, {
+              method: 'POST',
+              body: form,
+            });
+            const tgData = await tgRes.json().catch(() => null);
+            const photos = tgData?.ok && Array.isArray(tgData.result?.photo) ? tgData.result.photo : [];
+            if (photos.length > 0) {
+              telegramFileId = photos[photos.length - 1].file_id;
+              storageMode = 'TELEGRAM_FILE_ID';
+            }
+          } catch {
+            // Fall back cleanly to compressed D1 storage below
+          }
+        }
+
+        const storedPayload = telegramFileId
+          ? {
+              mediaId,
+              telegramFileId,
+              mimeType,
+              fileName,
+              sizeBytes: approxBytes,
+              storageMode,
+              createdAt: nowIso,
+            }
+          : {
+              mediaId,
+              dataUrl: `data:${mimeType};base64,${base64Payload}`,
+              mimeType,
+              fileName,
+              sizeBytes: approxBytes,
+              storageMode,
+              createdAt: nowIso,
+            };
+
+        await d1
+          .prepare(
+            `INSERT OR REPLACE INTO system_settings (setting_key, setting_value_json, updated_by_admin_id, updated_at)
+             VALUES (?, ?, ?, ?)`
+          )
+          .bind(`step_media:${mediaId}`, JSON.stringify(storedPayload), auth.admin.id, nowIso)
+          .run();
+
+        return jsonResponse(
+          {
+            ok: true,
+            mediaId,
+            imageUrl: `/api/v1/public/step-media/${mediaId}`,
+            storageMode,
+            sizeBytes: approxBytes,
+          },
+          200,
+          request
+        );
+      }
+
+      if (path === '/api/v1/admin/force-join/test' && method === 'POST') {
+        const auth = await resolveD1AdminUser(request, d1, 'canManageRewards');
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, auth.error.status, request);
+        }
+
+        const body = await request.json().catch(() => ({}));
+        const rawChat = String(body.chatId || body.inviteUrl || '').trim();
+        const normalizedChatId = extractTelegramChatIdFromInput(rawChat);
+        if (!normalizedChatId) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'INVALID_CHAT_ID',
+                message: 'Enter a valid Telegram @username, t.me link, or numeric -100... chat ID.',
+              },
+            },
+            400,
+            request
+          );
+        }
+
+        const botToken = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+        if (!botToken) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'BOT_TOKEN_MISSING',
+                message: 'TELEGRAM_BOT_TOKEN is not configured on the Worker.',
+              },
+            },
+            503,
+            request
+          );
+        }
+
+        try {
+          const chatRes = await fetch(
+            `https://api.telegram.org/bot${botToken}/getChat?chat_id=${encodeURIComponent(normalizedChatId)}`
+          );
+          const chatData = await chatRes.json().catch(() => null);
+          if (!chatData?.ok || !chatData.result) {
+            return jsonResponse(
+              {
+                ok: false,
+                error: {
+                  code: 'CHAT_NOT_FOUND',
+                  message: `Telegram could not find "${normalizedChatId}" (${chatData?.description || 'chat not found'}). Make sure the channel/group exists and the bot is added as Admin.`,
+                },
+              },
+              400,
+              request
+            );
+          }
+
+          const chat = chatData.result;
+          const resolvedUsername = chat.username ? `@${chat.username}` : String(chat.id);
+          const resolvedInvite =
+            chat.username
+              ? `https://t.me/${chat.username}`
+              : chat.invite_link || normalizeTelegramInviteUrl(body.inviteUrl, normalizedChatId);
+
+          return jsonResponse(
+            {
+              ok: true,
+              reachable: true,
+              chat: {
+                id: String(chat.id),
+                chatId: resolvedUsername,
+                title: chat.title || resolvedUsername,
+                type: chat.type || 'channel',
+                inviteUrl: resolvedInvite,
+              },
+              message: `Verified! Bot can reach "${chat.title || resolvedUsername}" (${chat.type || 'chat'}).`,
+            },
+            200,
+            request
+          );
+        } catch (err) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'TELEGRAM_API_ERROR',
+                message: `Unable to reach Telegram API: ${err?.message || String(err)}`,
+              },
+            },
+            502,
+            request
+          );
+        }
+      }
+
       if (path === '/api/v1/admin/tasks' && method === 'POST') {
         const auth = await resolveD1AdminUser(request, d1, 'canManageTasks');
         if (auth.error) {
@@ -7343,7 +8210,7 @@ export default {
         const verificationType = String(body.verificationType || 'MANUAL_SCREENSHOT').trim();
         const proofRequirement = String(body.proofRequirement || 'PHOTO').trim();
         const proofInstructions = String(body.proofInstructions || 'Upload a clear screenshot from your device.').trim();
-        const targetUrl = String(body.targetUrl || 'https://t.me/cashvibeUpdates').trim();
+        const rawTargetUrl = String(body.targetUrl || '').trim();
         const rewardPaise = Math.max(50, Number(body.rewardPaise || 500));
         const maxCompletions = Math.max(1, Number(body.maxUserCompletions || 100));
         const totalBudgetPaise = Math.max(rewardPaise, Number(body.totalBudgetPaise || rewardPaise * maxCompletions));
@@ -7380,6 +8247,16 @@ export default {
           })
           .filter((s) => s.instructionText.length > 0 || s.linkUrl.length > 0 || s.imageUrl.length > 0);
 
+        const resolvedTargetChannel =
+          extractTelegramChatIdFromInput(body.targetChannelUsername || body.telegramTargetChatId || '') ||
+          extractTelegramChatIdFromInput(rawTargetUrl) ||
+          extractTelegramChatIdFromInput(cleanSteps.find((s) => s.linkUrl)?.linkUrl || '');
+
+        const targetUrl =
+          rawTargetUrl ||
+          cleanSteps.find((s) => s.linkUrl)?.linkUrl ||
+          (resolvedTargetChannel ? normalizeTelegramInviteUrl('', resolvedTargetChannel) : '');
+
         if (cleanSteps.length === 0) {
           cleanSteps.push({
             stepNumber: 1,
@@ -7409,6 +8286,26 @@ export default {
         const requestedStatus = String(body.status || 'ACTIVE').toUpperCase();
         const allowedStatuses = new Set(['DRAFT', 'ACTIVE', 'PAUSED', 'SCHEDULED', 'EXPIRED', 'COMPLETED', 'ARCHIVED']);
         const finalStatus = allowedStatuses.has(requestedStatus) ? requestedStatus : 'ACTIVE';
+
+        const isAutoTelegramJoin =
+          category === 'TELEGRAM_JOIN' ||
+          verificationType === 'TELEGRAM_CHAT_MEMBER' ||
+          verificationType === 'AUTO_TELEGRAM_JOIN';
+
+        if (isAutoTelegramJoin && finalStatus === 'ACTIVE' && !resolvedTargetChannel) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'TARGET_CHANNEL_REQUIRED',
+                message:
+                  'Telegram Join tasks require a target Telegram @channel, t.me link, or -100... chat ID so the server can verify membership via getChatMember.',
+              },
+            },
+            400,
+            request
+          );
+        }
 
         // Inspect actual D1 tasks columns so any optional FK columns (created_by, admin_id, etc.) are safely populated
         const taskColsRes = await d1.prepare(`PRAGMA table_info("tasks")`).all().catch(() => ({ results: [] }));
@@ -7457,11 +8354,11 @@ export default {
           body.thumbnailUrl || null,
           category,
           verificationType,
-          verificationType === 'TELEGRAM_CHAT_MEMBER' ? 'AUTO_TELEGRAM_JOIN' : 'MANUAL_PROOF',
+          isAutoTelegramJoin ? 'AUTO_TELEGRAM_JOIN' : 'MANUAL_PROOF',
           proofRequirement,
           proofInstructions,
-          targetUrl,
-          body.targetChannelUsername || null,
+          targetUrl || null,
+          resolvedTargetChannel || null,
           rewardPaise,
           totalBudgetPaise,
           0,
@@ -7483,6 +8380,10 @@ export default {
           nowIso,
         ];
 
+        if (taskColNames.has('telegram_target_chat_id')) {
+          insertCols.push('telegram_target_chat_id');
+          insertVals.push(resolvedTargetChannel || null);
+        }
         if (taskColNames.has('instruction_images_json')) {
           insertCols.push('instruction_images_json');
           insertVals.push(instructionImagesJson);
@@ -7631,6 +8532,23 @@ export default {
                 .map((s) => ({ label: s.linkLabel || s.title || 'Open Link', url: s.linkUrl }))
         );
 
+        const resolvedUpdateTargetChannel =
+          extractTelegramChatIdFromInput(body.targetChannelUsername || body.telegramTargetChatId || '') ||
+          extractTelegramChatIdFromInput(body.targetUrl || '') ||
+          extractTelegramChatIdFromInput(cleanSteps.find((s) => s.linkUrl)?.linkUrl || '');
+        const resolvedUpdateVerificationMode =
+          body.category === 'TELEGRAM_JOIN' ||
+          body.verificationType === 'TELEGRAM_CHAT_MEMBER' ||
+          body.verificationType === 'AUTO_TELEGRAM_JOIN'
+            ? 'AUTO_TELEGRAM_JOIN'
+            : body.verificationType
+            ? 'MANUAL_PROOF'
+            : null;
+        const resolvedUpdateTargetUrl =
+          String(body.targetUrl || '').trim() ||
+          cleanSteps.find((s) => s.linkUrl)?.linkUrl ||
+          (resolvedUpdateTargetChannel ? normalizeTelegramInviteUrl('', resolvedUpdateTargetChannel) : null);
+
         await d1
           .prepare(
             `UPDATE tasks
@@ -7639,9 +8557,11 @@ export default {
                  detailed_description = COALESCE(?, detailed_description),
                  category = COALESCE(?, category),
                  verification_type = COALESCE(?, verification_type),
+                 verification_mode = COALESCE(?, verification_mode),
                  proof_requirement = COALESCE(?, proof_requirement),
                  proof_instructions = COALESCE(?, proof_instructions),
                  target_url = COALESCE(?, target_url),
+                 target_channel_username = COALESCE(?, target_channel_username),
                  reward_paise = COALESCE(?, reward_paise),
                  total_budget_paise = COALESCE(?, total_budget_paise),
                  max_user_completions = COALESCE(?, max_user_completions),
@@ -7661,9 +8581,11 @@ export default {
             body.detailedDescription || null,
             body.category || null,
             body.verificationType || null,
+            resolvedUpdateVerificationMode,
             body.proofRequirement || null,
             body.proofInstructions || null,
-            body.targetUrl || null,
+            resolvedUpdateTargetUrl,
+            resolvedUpdateTargetChannel || null,
             body.rewardPaise ? Number(body.rewardPaise) : null,
             body.totalBudgetPaise ? Number(body.totalBudgetPaise) : null,
             body.maxUserCompletions ? Number(body.maxUserCompletions) : null,
@@ -7776,6 +8698,45 @@ export default {
         }
 
         const curConfig = await getD1PlatformConfig(d1, env);
+        const normalizedForceJoinChannels = Array.isArray(body.forceJoinChannels)
+          ? normalizeForceJoinChannels({
+              ...curConfig,
+              ...body,
+              forceJoinChannels: body.forceJoinChannels,
+            })
+          : normalizeForceJoinChannels({
+              ...curConfig,
+              ...body,
+            });
+        const enabledForceJoin = normalizedForceJoinChannels.filter((c) => c.enabled !== false);
+        const primarySupport =
+          enabledForceJoin.find((c) => /help|support|group|chat|discuss/i.test(`${c.label} ${c.chatId}`)) ||
+          enabledForceJoin[0] ||
+          null;
+        const secondaryUpdates =
+          enabledForceJoin.find((c) => primarySupport && c.id !== primarySupport.id) || null;
+
+        const cleanSupportUrl =
+          String(body.supportGroupUrl || '').trim() ||
+          primarySupport?.inviteUrl ||
+          curConfig.supportGroupUrl ||
+          'https://t.me/Cashvibehelp';
+        const cleanSupportHandle =
+          extractTelegramChatIdFromInput(body.mandatoryDiscussionGroup || '') ||
+          primarySupport?.chatId ||
+          curConfig.mandatoryDiscussionGroup ||
+          '@Cashvibehelp';
+        const cleanUpdatesHandle =
+          secondaryUpdates?.chatId ||
+          (body.mandatoryUpdatesChannel !== undefined
+            ? extractTelegramChatIdFromInput(body.mandatoryUpdatesChannel)
+            : curConfig.mandatoryUpdatesChannel || '');
+        const cleanUpdatesUrl =
+          secondaryUpdates?.inviteUrl ||
+          (body.updatesChannelUrl !== undefined
+            ? normalizeTelegramInviteUrl(body.updatesChannelUrl, cleanUpdatesHandle)
+            : curConfig.updatesChannelUrl || '');
+
         const updatedConfig = {
           ...curConfig,
           minWithdrawalPaise: Number(body.minWithdrawalPaise ?? curConfig.minWithdrawalPaise ?? 10000),
@@ -7790,8 +8751,14 @@ export default {
           scratchCardEnabled: body.scratchCardEnabled !== false,
           dailyScratchLimit: Number(body.dailyScratchLimit ?? curConfig.dailyScratchLimit ?? 2),
           weeklyScratchLimit: Number(body.weeklyScratchLimit ?? curConfig.weeklyScratchLimit ?? 14),
-          supportGroupUrl: body.supportGroupUrl || curConfig.supportGroupUrl,
-          updatesChannelUrl: body.updatesChannelUrl || curConfig.updatesChannelUrl,
+          forceJoinChannels: normalizedForceJoinChannels,
+          activeForceJoinChannels: enabledForceJoin,
+          mandatoryDiscussionGroup: cleanSupportHandle,
+          supportGroupUrl: cleanSupportUrl,
+          discussionGroupUrl: cleanSupportUrl,
+          mandatoryUpdatesChannel: cleanUpdatesHandle,
+          updatesChannelUrl: cleanUpdatesUrl,
+          updateChannelUrl: cleanUpdatesUrl,
           botUrl: body.botUrl || curConfig.botUrl,
           botUsername: body.botUsername || curConfig.botUsername,
         };
@@ -7840,12 +8807,13 @@ export default {
 
         await d1.batch(stmts);
         invalidateD1ConfigCache();
+        invalidateForceJoinCache();
 
         return jsonResponse(
           {
             ok: true,
             platformConfig: updatedConfig,
-            message: 'Reward, referral, withdrawal, and probability settings saved to D1!',
+            message: 'Reward, referral, force-join channels, and probability settings saved to D1!',
           },
           200,
           request
