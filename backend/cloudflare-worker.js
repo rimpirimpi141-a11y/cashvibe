@@ -891,7 +891,7 @@ async function verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh = false
     : normalizeForceJoinChannels(config).filter((ch) => ch.enabled !== false && ch.chatId && ch.inviteUrl);
 
   if (activeChannels.length === 0) {
-    return { ok: true, verified: true, channels: [], missing: [] };
+    return { ok: true, verified: true, allJoined: true, channels: [], missing: [] };
   }
 
   const botToken = String(env?.TELEGRAM_BOT_TOKEN || '').trim();
@@ -901,6 +901,7 @@ async function verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh = false
     return {
       ok: storedOk,
       verified: storedOk,
+      allJoined: storedOk,
       channels: activeChannels.map((ch) => ({ ...ch, isMember: storedOk, status: storedOk ? 'member' : 'unknown' })),
       missing: storedOk ? [] : activeChannels,
     };
@@ -968,7 +969,7 @@ async function verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh = false
     user.updates_channel_verified = 1;
     user.channel_verified = 1;
 
-    const result = { ok: true, verified: true, channels: checks, missing: [] };
+    const result = { ok: true, verified: true, allJoined: true, channels: checks, missing: [] };
     FORCE_JOIN_LIVE_CACHE.set(cacheKey, { verified: true, ts: nowMs, result });
     if (FORCE_JOIN_LIVE_CACHE.size > 3000) {
       for (const [k, v] of FORCE_JOIN_LIVE_CACHE.entries()) {
@@ -1002,7 +1003,7 @@ async function verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh = false
   user.updates_channel_verified = 0;
   user.channel_verified = 0;
 
-  return { ok: false, verified: false, channels: checks, missing };
+  return { ok: false, verified: false, allJoined: false, channels: checks, missing };
 }
 
 function resolveTaskTargetTelegramChat(task) {
@@ -4616,7 +4617,11 @@ export default {
               isRestrictedDuplicate:
                 user.account_status !== 'ACTIVE' ||
                 user.risk_tier === 'RESTRICTED' ||
-                Boolean(deviceProfile?.primary_owner_user_id && deviceProfile.primary_owner_user_id !== user.id),
+                Boolean(
+                  deviceProfile?.primary_owner_user_id &&
+                    deviceProfile.primary_owner_user_id !== user.id &&
+                    Number(deviceProfile.family_sharing_mode) !== 1
+                ),
               householdAccountsOnDevice: householdAccountsRes.results || [],
               deviceChangeRequests: myDeviceChangeRequests,
               changeRequests: myDeviceChangeRequests,
@@ -4632,7 +4637,7 @@ export default {
           },
           200,
           request,
-          { 'x-cashvibe-session-token': sessionToken }
+          { 'x-cashvibe-session-token': sessionToken, 'Cache-Control': 'no-store' }
         );
       }
 
@@ -4670,10 +4675,13 @@ export default {
           {
             ok: true,
             forceJoinStatus: fjCheck,
-            message: 'Community membership verified! Now verify your primary device to unlock all CashVibe rewards.',
+            message: user.device_verified
+              ? 'Community membership verified! Unlocking CashVibe...'
+              : 'Community membership verified! Now verify your primary device to unlock all CashVibe rewards.',
           },
           200,
-          request
+          request,
+          { 'Cache-Control': 'no-store' }
         );
       }
 

@@ -798,9 +798,17 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
     );
   }
 
+  const fjStatus = appState?.forceJoinStatus;
   const isCommunityVerified =
-    appState?.forceJoinStatus !== undefined
-      ? Boolean(appState.forceJoinStatus.allJoined)
+    fjStatus !== undefined && fjStatus !== null
+      ? Boolean(
+          fjStatus.allJoined ??
+            fjStatus.verified ??
+            fjStatus.ok ??
+            (Array.isArray(fjStatus.channels) &&
+              fjStatus.channels.length > 0 &&
+              fjStatus.channels.every((c: any) => Boolean(c.isMember)))
+        )
       : Boolean(user.discussion_group_verified && user.updates_channel_verified);
   const isDeviceBoundAndVerified = Boolean(user.device_verified) && !isRestrictedDuplicate;
 

@@ -982,6 +982,22 @@ apiRouter.get('/app/state', (req, res) => {
     sessionSecret
   );
   res.setHeader('x-cashvibe-session-token', sessionToken);
+  res.setHeader('Cache-Control', 'no-store');
+
+  const activeFjChannels = Array.isArray(config.activeForceJoinChannels) ? config.activeForceJoinChannels : [];
+  const communityOk =
+    activeFjChannels.length === 0 || Boolean(user.discussion_group_verified && user.updates_channel_verified);
+  const forceJoinStatus = {
+    ok: communityOk,
+    verified: communityOk,
+    allJoined: communityOk,
+    channels: activeFjChannels.map((ch) => ({
+      ...ch,
+      isMember: communityOk,
+      status: communityOk ? 'member' : 'left',
+    })),
+    missing: communityOk ? [] : activeFjChannels,
+  };
 
   res.json({
     ok: true,
@@ -989,6 +1005,7 @@ apiRouter.get('/app/state', (req, res) => {
     user,
     wallet,
     config,
+    forceJoinStatus,
     withdrawalEligibility,
     tasks,
     withdrawals,
@@ -1010,7 +1027,11 @@ apiRouter.get('/app/state', (req, res) => {
       isRestrictedDuplicate:
         user.account_status !== 'ACTIVE' ||
         user.risk_tier === 'RESTRICTED' ||
-        Boolean(deviceProfile?.primary_owner_user_id && deviceProfile.primary_owner_user_id !== user.id),
+        Boolean(
+          deviceProfile?.primary_owner_user_id &&
+            deviceProfile.primary_owner_user_id !== user.id &&
+            Number(deviceProfile.family_sharing_mode) !== 1
+        ),
       householdAccountsOnDevice,
       deviceChangeRequests: myDeviceChangeRequests,
       changeRequests: myDeviceChangeRequests,
@@ -1122,11 +1143,14 @@ apiRouter.post('/auth/verify-force-join', async (req, res) => {
     WHERE referred_user_id = ?
   `).run(user.id);
 
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
     ok: true,
     verificationMode: mustVerifyViaTelegramApi ? 'LIVE_TELEGRAM_GET_CHAT_MEMBER' : 'DEV_PREVIEW_SIMULATED',
-    forceJoinStatus: { allJoined: true, channels: channelChecks },
-    message: 'Community membership verified!',
+    forceJoinStatus: { ok: true, verified: true, allJoined: true, channels: channelChecks, missing: [] },
+    message: user.device_verified
+      ? 'Community membership verified! Unlocking CashVibe...'
+      : 'Community membership verified!',
   });
 });
 

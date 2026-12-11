@@ -87,8 +87,8 @@ export default function App() {
       }
 
       const [bootRes, stateRes] = await Promise.all([
-        apiFetch('/api/v1/public/bootstrap'),
-        apiFetch('/api/v1/app/state', { headers }),
+        apiFetch('/api/v1/public/bootstrap', { cache: 'no-store' }),
+        apiFetch('/api/v1/app/state', { headers, cache: 'no-store' }),
       ]);
       const bootJson = await bootRes.json();
       const stateJson = await stateRes.json();
