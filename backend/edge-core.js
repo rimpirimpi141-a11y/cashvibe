@@ -732,3 +732,85 @@ export function verifyCompactStartAppToken(token, secretKey) {
   }
 }
 
+// ============================================================================
+// TERMS & CONDITIONS GATE + 80% TASK-EARNED WITHDRAWAL RULE (EDGE-PURE)
+// ============================================================================
+
+export const CURRENT_TERMS_VERSION = '2026-04-v1';
+export const MIN_TASK_EARNING_WITHDRAWAL_PERCENT = 80;
+
+export function isUserTermsAccepted(user, requiredVersion = CURRENT_TERMS_VERSION) {
+  if (!user || typeof user !== 'object') return false;
+  const acceptedFlag = Number(user.terms_accepted || 0) === 1 || user.terms_accepted === true;
+  if (!acceptedFlag) return false;
+  const acceptedVersion = String(user.terms_version || '').trim();
+  const targetVersion = String(requiredVersion || CURRENT_TERMS_VERSION).trim();
+  if (!targetVersion) return true;
+  return acceptedVersion === targetVersion;
+}
+
+export function computeTaskEarningWithdrawalRule({
+  taskEarnedPaise = 0,
+  totalEarnedPaise = 0,
+  approvedTaskCount = 0,
+  minTaskPercent = MIN_TASK_EARNING_WITHDRAWAL_PERCENT
+} = {}) {
+  const safeMinPercent = Math.max(
+    MIN_TASK_EARNING_WITHDRAWAL_PERCENT,
+    Math.min(100, Math.trunc(Number(minTaskPercent) || MIN_TASK_EARNING_WITHDRAWAL_PERCENT))
+  );
+  const safeTaskPaise = Math.max(0, Math.trunc(Number(taskEarnedPaise) || 0));
+  const safeTotalPaise = Math.max(safeTaskPaise, Math.trunc(Number(totalEarnedPaise) || 0));
+  const safeNonTaskPaise = Math.max(0, safeTotalPaise - safeTaskPaise);
+  const safeApprovedCount = Math.max(0, Math.trunc(Number(approvedTaskCount) || 0));
+
+  const taskEarningPercent =
+    safeTotalPaise > 0
+      ? Math.min(100, Number(((safeTaskPaise * 100) / safeTotalPaise).toFixed(1)))
+      : 0;
+  const bonusEarningPercent =
+    safeTotalPaise > 0 ? Math.max(0, Number((100 - taskEarningPercent).toFixed(1))) : 0;
+
+  const hasApprovedTask = safeApprovedCount >= 1;
+  const meetsTaskRatio =
+    safeTotalPaise > 0 && safeTaskPaise * 100 >= safeTotalPaise * safeMinPercent;
+  const isEligibleByTaskRatio = hasApprovedTask && meetsTaskRatio;
+
+  let additionalTaskPaiseNeeded = 0;
+  if (!meetsTaskRatio && safeMinPercent < 100) {
+    const denominator = 100 - safeMinPercent;
+    const numerator = Math.max(
+      0,
+      safeNonTaskPaise * safeMinPercent - safeTaskPaise * denominator
+    );
+    additionalTaskPaiseNeeded = Math.ceil(numerator / denominator);
+  }
+
+  let taskRuleMessage = '';
+  if (!hasApprovedTask && additionalTaskPaiseNeeded > 0) {
+    taskRuleMessage = `Complete at least 1 approved task and earn ₹${(additionalTaskPaiseNeeded / 100).toFixed(2)} from tasks to meet the ${safeMinPercent}% task-earning requirement.`;
+  } else if (!hasApprovedTask) {
+    taskRuleMessage = `Complete at least 1 approved task to unlock withdrawals. At least ${safeMinPercent}% of your total earnings must come from approved tasks.`;
+  } else if (!meetsTaskRatio) {
+    taskRuleMessage = `At least ${safeMinPercent}% of your total earnings must come from approved tasks (currently ${taskEarningPercent}%). Earn ₹${(additionalTaskPaiseNeeded / 100).toFixed(2)} more from approved tasks to unlock withdrawals.`;
+  } else {
+    taskRuleMessage = `${safeMinPercent}% Task-Earning Rule met (${taskEarningPercent}% from ${safeApprovedCount} approved task${safeApprovedCount === 1 ? '' : 's'}).`;
+  }
+
+  return {
+    isEligibleByTaskRatio,
+    hasApprovedTask,
+    meetsTaskRatio,
+    minTaskPercentRequired: safeMinPercent,
+    approvedTaskCount: safeApprovedCount,
+    taskEarnedPaise: safeTaskPaise,
+    nonTaskEarnedPaise: safeNonTaskPaise,
+    totalEarnedPaise: safeTotalPaise,
+    taskEarningPercent,
+    bonusEarningPercent,
+    additionalTaskPaiseNeeded,
+    taskRuleMessage
+  };
+}
+
+

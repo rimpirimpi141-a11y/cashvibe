@@ -38,6 +38,10 @@ import {
   normalizeForceJoinChannels,
   extractTelegramChatIdFromInput,
   normalizeTelegramInviteUrl,
+  CURRENT_TERMS_VERSION,
+  MIN_TASK_EARNING_WITHDRAWAL_PERCENT,
+  isUserTermsAccepted,
+  computeTaskEarningWithdrawalRule,
 } from './edge-core.js';
 
 export const apiRouter = express.Router();
@@ -54,17 +58,52 @@ function computeDeviceFingerprintHash(rawValue, preservePrefix = '') {
   return crypto.createHash('sha256').update(str).digest('hex').slice(0, 24);
 }
 
-export function getWithdrawalReferralEligibility(db, userId, config = null) {
+export function getWithdrawalReferralEligibility(db, userId, config = null, walletSummary = null) {
   const cfg = config || getPlatformConfig(db);
   const minReferralsRequired = Math.max(2, Math.trunc(Number(cfg.minReferralsForWithdrawal ?? 2)));
+  const minTaskPercent = Math.max(
+    MIN_TASK_EARNING_WITHDRAWAL_PERCENT,
+    Math.trunc(Number(cfg.minTaskEarningPercentForWithdrawal ?? MIN_TASK_EARNING_WITHDRAWAL_PERCENT))
+  );
   const qualifiedReferralsCount = countEligibleSuccessfulReferrals(db, userId);
   const remainingReferralsRequired = Math.max(0, minReferralsRequired - qualifiedReferralsCount);
+  const isEligibleByReferrals = qualifiedReferralsCount >= minReferralsRequired;
+
+  const taskAgg = db
+    .prepare(
+      `SELECT COUNT(*) AS approved_task_count,
+              COALESCE(SUM(CASE WHEN reward_paise_locked > 0 THEN reward_paise_locked ELSE reward_paise END), 0) AS task_earned_paise
+       FROM task_submissions
+       WHERE user_id = ? AND status = 'APPROVED'`
+    )
+    .get(userId);
+
+  const walletRow =
+    walletSummary ||
+    db.prepare(`SELECT lifetime_earned_paise FROM user_wallet_summaries WHERE user_id = ?`).get(userId);
+
+  const approvedTaskCount = Math.max(0, Math.trunc(Number(taskAgg?.approved_task_count || 0)));
+  const taskEarnedPaise = Math.max(0, Math.trunc(Number(taskAgg?.task_earned_paise || 0)));
+  const totalEarnedPaise = Math.max(
+    taskEarnedPaise,
+    Math.trunc(Number(walletRow?.lifetime_earned_paise || 0))
+  );
+
+  const taskRule = computeTaskEarningWithdrawalRule({
+    taskEarnedPaise,
+    totalEarnedPaise,
+    approvedTaskCount,
+    minTaskPercent,
+  });
+
   return {
     minReferralsRequired,
     qualifiedReferralsCount,
     remainingReferralsRequired,
-    isEligibleByReferrals: qualifiedReferralsCount >= minReferralsRequired,
+    isEligibleByReferrals,
     requiredMessage: 'You need at least 2 successful referrals to withdraw your money.',
+    ...taskRule,
+    isEligibleForWithdrawal: isEligibleByReferrals && taskRule.isEligibleByTaskRatio,
   };
 }
 
@@ -313,6 +352,17 @@ function assertUserEligibleForRewards(user, res) {
         code: 'DEVICE_VERIFICATION_REQUIRED',
         message:
           'Strict 1-Account-Per-Device Policy: Please verify and bind your primary device before starting tasks or claiming rewards.',
+      },
+    });
+    return false;
+  }
+  if (!isUserTermsAccepted(user, CURRENT_TERMS_VERSION)) {
+    res.status(403).json({
+      ok: false,
+      error: {
+        code: 'TERMS_ACCEPTANCE_REQUIRED',
+        message:
+          'Please review and accept the CashVibe Terms & Conditions before accessing tasks, rewards, or withdrawals.',
       },
     });
     return false;
@@ -967,7 +1017,13 @@ apiRouter.get('/app/state', (req, res) => {
         .all(user.primary_device_id)
     : [];
 
-  const withdrawalEligibility = getWithdrawalReferralEligibility(db, user.id, config);
+  const withdrawalEligibility = getWithdrawalReferralEligibility(db, user.id, config, wallet);
+  const termsStatus = {
+    accepted: isUserTermsAccepted(user, CURRENT_TERMS_VERSION),
+    version: CURRENT_TERMS_VERSION,
+    acceptedVersion: user.terms_version || null,
+    acceptedAt: user.terms_accepted_at || null,
+  };
   const sessionSecret =
     process.env.TELEGRAM_BOT_TOKEN ||
     process.env.DEVICE_FINGERPRINT_SECRET ||
@@ -1006,6 +1062,7 @@ apiRouter.get('/app/state', (req, res) => {
     wallet,
     config,
     forceJoinStatus,
+    termsStatus,
     withdrawalEligibility,
     tasks,
     withdrawals,
@@ -1046,6 +1103,46 @@ apiRouter.get('/app/state', (req, res) => {
     },
   });
 });
+
+// Terms & Conditions Acceptance from Mini App
+const handleAcceptTerms = (req, res) => {
+  const db = getDb();
+  const user = resolveMiniAppUser(req, db);
+  if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
+  if (req.body?.accepted !== true) {
+    return res.status(400).json({
+      ok: false,
+      error: {
+        code: 'TERMS_CHECKBOX_REQUIRED',
+        message: 'Please check the Accept Terms & Conditions box to continue.',
+      },
+    });
+  }
+  const acceptedAtIso = new Date().toISOString();
+  const nowMs = Date.now();
+  db.prepare(
+    `UPDATE users
+     SET terms_accepted = 1,
+         terms_version = ?,
+         terms_accepted_at = ?,
+         onboarding_completed = 1,
+         updated_at = ?
+     WHERE id = ?`
+  ).run(CURRENT_TERMS_VERSION, acceptedAtIso, nowMs, user.id);
+
+  return res.json({
+    ok: true,
+    termsStatus: {
+      accepted: true,
+      version: CURRENT_TERMS_VERSION,
+      acceptedVersion: CURRENT_TERMS_VERSION,
+      acceptedAt: acceptedAtIso,
+    },
+    message: 'Terms & Conditions accepted. Welcome to CashVibe!',
+  });
+};
+apiRouter.post('/auth/accept-terms', handleAcceptTerms);
+apiRouter.post('/terms/accept', handleAcceptTerms);
 
 async function checkTelegramChatMembership(botToken, chatIdentifier, telegramUserId) {
   const url = `https://api.telegram.org/bot${botToken}/getChatMember?chat_id=${encodeURIComponent(
@@ -2657,7 +2754,7 @@ apiRouter.post('/rewards/achievements/:achievementId/claim', (req, res) => {
 // 5. DOUBLE-ENTRY WALLET WITHDRAWAL ENDPOINT
 // ============================================================================
 
-apiRouter.post('/wallet/withdraw', (req, res) => {
+const handleWalletWithdraw = (req, res) => {
   const db = getDb();
   const user = resolveMiniAppUser(req, db);
   if (!user) return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } });
@@ -2667,8 +2764,27 @@ apiRouter.post('/wallet/withdraw', (req, res) => {
   const minWithdrawalPaise = Number(config.minWithdrawalPaise ?? 5000);
   const feePaise = Number(config.withdrawalFeePaise ?? 0);
 
-  // CRITICAL WITHDRAWAL RULE: Enforce minimum successful & eligible referrals (minimum 2) on the backend
-  const withdrawalEligibility = getWithdrawalReferralEligibility(db, user.id, config);
+  const wallet = ensureUserLedgerAccounts(db, user.id);
+
+  // CRITICAL WITHDRAWAL RULES: Enforce 80% Task-Earned ratio + >= 1 approved task AND >= 2 eligible referrals
+  const withdrawalEligibility = getWithdrawalReferralEligibility(db, user.id, config, wallet);
+  if (!withdrawalEligibility.isEligibleByTaskRatio) {
+    return res.status(400).json({
+      ok: false,
+      error: {
+        code: 'INSUFFICIENT_TASK_EARNING_RATIO',
+        message: withdrawalEligibility.taskRuleMessage,
+        minTaskPercentRequired: withdrawalEligibility.minTaskPercentRequired,
+        taskEarningPercent: withdrawalEligibility.taskEarningPercent,
+        approvedTaskCount: withdrawalEligibility.approvedTaskCount,
+        taskEarnedPaise: withdrawalEligibility.taskEarnedPaise,
+        totalEarnedPaise: withdrawalEligibility.totalEarnedPaise,
+        additionalTaskPaiseNeeded: withdrawalEligibility.additionalTaskPaiseNeeded,
+      },
+      withdrawalEligibility,
+    });
+  }
+
   if (!withdrawalEligibility.isEligibleByReferrals) {
     return res.status(400).json({
       ok: false,
@@ -2707,7 +2823,6 @@ apiRouter.post('/wallet/withdraw', (req, res) => {
     });
   }
 
-  const wallet = ensureUserLedgerAccounts(db, user.id);
   if (wallet.available_paise < requestedAmountPaise) {
     return res.status(400).json({
       ok: false,
@@ -2761,7 +2876,9 @@ apiRouter.post('/wallet/withdraw', (req, res) => {
     lockLedgerTxId: lockTx.transaction.id,
     message: `Withdrawal request for ₹${(requestedAmountPaise / 100).toFixed(2)} submitted!`,
   });
-});
+};
+apiRouter.post('/wallet/withdraw', handleWalletWithdraw);
+apiRouter.post('/withdraw', handleWalletWithdraw);
 
 // ============================================================================
 // 6. STANDALONE ADMIN CONTROL PANEL AUTHENTICATION & SECURE FIRST-RUN TOTP QR SETUP

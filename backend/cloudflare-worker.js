@@ -35,7 +35,11 @@ import {
   verifyTelegramWebAppInitData,
   createMiniAppSessionToken,
   verifyMiniAppSessionToken,
-  createCompactStartAppToken
+  createCompactStartAppToken,
+  CURRENT_TERMS_VERSION,
+  MIN_TASK_EARNING_WITHDRAWAL_PERCENT,
+  isUserTermsAccepted,
+  computeTaskEarningWithdrawalRule
 } from './edge-core.js';
 
 function getCorsHeaders(request) {
@@ -805,27 +809,121 @@ async function ensureD1TelegramUser(d1, tgUser, referralPayload = null, config =
   return user;
 }
 
-async function getD1WithdrawalEligibility(d1, userId, config = null) {
+let D1_TERMS_COLUMNS_READY = false;
+
+async function ensureD1TermsColumns(d1) {
+  if (D1_TERMS_COLUMNS_READY || !d1) return true;
+  try {
+    const colsRes = await d1.prepare(`PRAGMA table_info("users")`).all();
+    const cols = new Set((colsRes?.results || []).map((c) => c.name));
+    if (!cols.has('terms_accepted')) {
+      await d1.prepare(`ALTER TABLE users ADD COLUMN terms_accepted INTEGER NOT NULL DEFAULT 0`).run().catch(() => null);
+    }
+    if (!cols.has('terms_version')) {
+      await d1.prepare(`ALTER TABLE users ADD COLUMN terms_version TEXT`).run().catch(() => null);
+    }
+    if (!cols.has('terms_accepted_at')) {
+      await d1.prepare(`ALTER TABLE users ADD COLUMN terms_accepted_at TEXT`).run().catch(() => null);
+    }
+    D1_TERMS_COLUMNS_READY = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function getD1WithdrawalEligibility(d1, userId, config = null, options = {}) {
   const cfg = config || (await getD1PlatformConfig(d1));
   const minReferralsRequired = Math.max(2, Math.trunc(Number(cfg.minReferralsForWithdrawal ?? 2)));
-  const row = await d1
-    .prepare(
-      `SELECT COUNT(*) AS cnt
-       FROM referrals
-       WHERE referrer_user_id = ?
-         AND (funnel_status = 'REWARD_SETTLED' OR status = 'QUALIFIED')
-         AND is_eligible_for_withdrawal_unlock = 1`
-    )
-    .bind(userId)
-    .first();
-  const qualifiedReferralsCount = Number(row?.cnt || 0);
+  const minTaskPercent = Math.max(
+    MIN_TASK_EARNING_WITHDRAWAL_PERCENT,
+    Math.trunc(Number(cfg.minTaskEarningPercentForWithdrawal ?? MIN_TASK_EARNING_WITHDRAWAL_PERCENT))
+  );
+
+  const hasPreloadedRefs = Array.isArray(options?.referrals);
+  const hasPreloadedSubs = Array.isArray(options?.submissions);
+  const preloadedWallet = options?.wallet || null;
+
+  const [refRow, taskRow, walletRow] = await Promise.all([
+    hasPreloadedRefs
+      ? Promise.resolve(null)
+      : d1
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM referrals
+             WHERE referrer_user_id = ?
+               AND (funnel_status = 'REWARD_SETTLED' OR status = 'QUALIFIED')
+               AND is_eligible_for_withdrawal_unlock = 1`
+          )
+          .bind(userId)
+          .first(),
+    hasPreloadedSubs
+      ? Promise.resolve(null)
+      : d1
+          .prepare(
+            `SELECT COUNT(*) AS approved_task_count,
+                    COALESCE(SUM(CASE WHEN reward_paise_locked > 0 THEN reward_paise_locked ELSE reward_paise END), 0) AS task_earned_paise
+             FROM task_submissions
+             WHERE user_id = ? AND status = 'APPROVED'`
+          )
+          .bind(userId)
+          .first(),
+    preloadedWallet
+      ? Promise.resolve(preloadedWallet)
+      : d1
+          .prepare(`SELECT lifetime_earned_paise FROM user_wallet_summaries WHERE user_id = ?`)
+          .bind(userId)
+          .first(),
+  ]);
+
+  let qualifiedReferralsCount = 0;
+  if (hasPreloadedRefs) {
+    qualifiedReferralsCount = options.referrals.filter(
+      (r) =>
+        (r.funnel_status === 'REWARD_SETTLED' || r.status === 'QUALIFIED') &&
+        Number(r.is_eligible_for_withdrawal_unlock ?? 1) === 1
+    ).length;
+  } else {
+    qualifiedReferralsCount = Number(refRow?.cnt || 0);
+  }
+
+  let approvedTaskCount = 0;
+  let taskEarnedPaise = 0;
+  if (hasPreloadedSubs) {
+    for (const sub of options.submissions) {
+      if (sub.status === 'APPROVED') {
+        approvedTaskCount += 1;
+        taskEarnedPaise += Math.max(0, Math.trunc(Number(sub.reward_paise_locked || sub.reward_paise || 0)));
+      }
+    }
+  } else {
+    approvedTaskCount = Math.max(0, Math.trunc(Number(taskRow?.approved_task_count || 0)));
+    taskEarnedPaise = Math.max(0, Math.trunc(Number(taskRow?.task_earned_paise || 0)));
+  }
+
+  const totalEarnedPaise = Math.max(
+    taskEarnedPaise,
+    Math.trunc(Number(walletRow?.lifetime_earned_paise || 0))
+  );
+
+  const taskRule = computeTaskEarningWithdrawalRule({
+    taskEarnedPaise,
+    totalEarnedPaise,
+    approvedTaskCount,
+    minTaskPercent,
+  });
+
   const remainingReferralsRequired = Math.max(0, minReferralsRequired - qualifiedReferralsCount);
+  const isEligibleByReferrals = qualifiedReferralsCount >= minReferralsRequired;
+
   return {
     minReferralsRequired,
     qualifiedReferralsCount,
     remainingReferralsRequired,
-    isEligibleByReferrals: qualifiedReferralsCount >= minReferralsRequired,
+    isEligibleByReferrals,
     requiredMessage: 'You need at least 2 successful referrals to withdraw your money.',
+    ...taskRule,
+    isEligibleForWithdrawal: isEligibleByReferrals && taskRule.isEligibleByTaskRatio,
   };
 }
 
@@ -3318,8 +3416,16 @@ async function handleD1TelegramWebhook(request, env, d1) {
     cmd === '/rules' ||
     cmd === '/help';
   const eligibility = needsEligibility
-    ? await getD1WithdrawalEligibility(d1, user.id, config)
-    : { isEligibleByReferrals: false, qualifiedReferralsCount: 0, minReferralsRequired: config.minReferralsForWithdrawal || 2 };
+    ? await getD1WithdrawalEligibility(d1, user.id, config, { wallet })
+    : {
+        isEligibleByReferrals: false,
+        qualifiedReferralsCount: 0,
+        minReferralsRequired: config.minReferralsForWithdrawal || 2,
+        isEligibleByTaskRatio: false,
+        taskEarningPercent: 0,
+        minTaskPercentRequired: MIN_TASK_EARNING_WITHDRAWAL_PERCENT,
+        additionalTaskPaiseNeeded: 0,
+      };
 
   let responseText = '';
   let inlineKeyboardRows = [];
@@ -3335,8 +3441,11 @@ async function handleD1TelegramWebhook(request, env, d1) {
     inlineKeyboardRows = [[{ text: '🚀 Launch CashVibe Mini App', url: authenticatedMiniAppLink, style: 'success' }]];
   } else if (cmd === '/balance' || cmd === '/wallet') {
     const eligLine = eligibility.isEligibleByReferrals
-      ? `✅ *Withdrawal Status*: Unlocked (*${eligibility.qualifiedReferralsCount} / ${eligibility.minReferralsRequired}* eligible referrals)`
-      : `⚠️ *Withdrawal Rule*: You need at least ${eligibility.minReferralsRequired} successful referrals to withdraw (*${eligibility.qualifiedReferralsCount} / ${eligibility.minReferralsRequired}* completed)`;
+      ? `✅ *Referral Rule*: Unlocked (*${eligibility.qualifiedReferralsCount} / ${eligibility.minReferralsRequired}* eligible referrals)`
+      : `⚠️ *Referral Rule*: You need at least ${eligibility.minReferralsRequired} successful referrals (*${eligibility.qualifiedReferralsCount} / ${eligibility.minReferralsRequired}* completed)`;
+    const taskRuleLine = eligibility.isEligibleByTaskRatio
+      ? `✅ *80% Task Rule*: Met (*${eligibility.taskEarningPercent}%* from approved tasks)`
+      : `⚠️ *80% Task Rule*: Currently *${eligibility.taskEarningPercent}%* from tasks (need *${eligibility.minTaskPercentRequired}%* from approved tasks to withdraw)`;
     responseText =
       `💰 *CashVibe Real-Time Wallet Summary*\n\n` +
       `• *Available Balance*: \`${formatPaise(wallet?.available_paise)}\`\n` +
@@ -3344,7 +3453,7 @@ async function handleD1TelegramWebhook(request, env, d1) {
       `• *Withdrawal Hold*: \`${formatPaise(wallet?.withdrawal_locked_paise)}\`\n` +
       `• *Lifetime Earned*: \`${formatPaise(wallet?.lifetime_earned_paise)}\`\n` +
       `• *Total Withdrawn*: \`${formatPaise(wallet?.withdrawn_paise)}\`\n\n` +
-      eligLine;
+      `${eligLine}\n${taskRuleLine}`;
     inlineKeyboardRows = [
       [{ text: '🚀 Open Wallet in Mini App', url: authenticatedMiniAppLink, style: 'success' }],
     ];
@@ -3608,6 +3717,7 @@ async function handleD1TelegramWebhook(request, env, d1) {
 // ============================================================================
 
 async function resolveD1MiniAppUser(request, env, d1) {
+  await ensureD1TermsColumns(d1);
   const url = new URL(request.url);
   const initDataHeader =
     request.headers.get('x-telegram-init-data') ||
@@ -3712,6 +3822,15 @@ function checkD1UserEligibleForRewards(user) {
       code: 'DEVICE_VERIFICATION_REQUIRED',
       message:
         'Strict 1-Account-Per-Device Policy: Please verify and bind your primary device on the Security Gate screen before starting tasks or claiming rewards.',
+    };
+  }
+  if (!isUserTermsAccepted(user, CURRENT_TERMS_VERSION)) {
+    return {
+      eligible: false,
+      status: 403,
+      code: 'TERMS_ACCEPTANCE_REQUIRED',
+      message:
+        'Please review and accept the CashVibe Terms & Conditions before accessing tasks, rewards, or withdrawals.',
     };
   }
   return { eligible: true };
@@ -4209,9 +4328,8 @@ export default {
         }
 
         const config = await getD1PlatformConfig(d1, env);
-        const [wallet, withdrawalEligibility, forceJoinStatus] = await Promise.all([
+        const [wallet, forceJoinStatus] = await Promise.all([
           ensureAndReconcileD1UserWallet(d1, user.id),
-          getD1WithdrawalEligibility(d1, user.id, config),
           verifyLiveD1ForceJoin(d1, env, user, config, { forceFresh: true }),
         ]);
         const todayKey = getTodayIstString();
@@ -4588,6 +4706,19 @@ export default {
           sessionSecret
         );
 
+        // Reuse already-fetched wallet, submissions & referrals (0 extra D1 reads!)
+        const withdrawalEligibility = await getD1WithdrawalEligibility(d1, user.id, config, {
+          wallet,
+          submissions,
+          referrals,
+        });
+        const termsStatus = {
+          accepted: isUserTermsAccepted(user, CURRENT_TERMS_VERSION),
+          version: CURRENT_TERMS_VERSION,
+          acceptedVersion: user.terms_version || null,
+          acceptedAt: user.terms_accepted_at || null,
+        };
+
         return jsonResponse(
           {
             ok: true,
@@ -4596,6 +4727,7 @@ export default {
             wallet,
             config,
             forceJoinStatus,
+            termsStatus,
             withdrawalEligibility,
             tasks,
             withdrawals,
@@ -4638,6 +4770,60 @@ export default {
           200,
           request,
           { 'x-cashvibe-session-token': sessionToken, 'Cache-Control': 'no-store' }
+        );
+      }
+
+      // ----------------------------------------------------------------------
+      // 4B. TERMS & CONDITIONS ACCEPTANCE ENDPOINT (PERSISTED TO D1 USERS)
+      // ----------------------------------------------------------------------
+      if ((path === '/api/v1/auth/accept-terms' || path === '/api/v1/terms/accept') && method === 'POST') {
+        const user = await resolveD1MiniAppUser(request, env, d1);
+        if (!user) {
+          return jsonResponse({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized session.' } }, 401, request);
+        }
+        const body = await request.json().catch(() => ({}));
+        if (body.accepted !== true) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'TERMS_CHECKBOX_REQUIRED',
+                message: 'Please check the Accept Terms & Conditions box to continue.',
+              },
+            },
+            400,
+            request
+          );
+        }
+        const acceptedAtIso = new Date().toISOString();
+        const nowMs = Date.now();
+        await ensureD1TermsColumns(d1);
+        await d1
+          .prepare(
+            `UPDATE users
+             SET terms_accepted = 1,
+                 terms_version = ?,
+                 terms_accepted_at = ?,
+                 onboarding_completed = 1,
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .bind(CURRENT_TERMS_VERSION, acceptedAtIso, nowMs, user.id)
+          .run();
+
+        return jsonResponse(
+          {
+            ok: true,
+            termsStatus: {
+              accepted: true,
+              version: CURRENT_TERMS_VERSION,
+              acceptedVersion: CURRENT_TERMS_VERSION,
+              acceptedAt: acceptedAtIso,
+            },
+            message: 'Terms & Conditions accepted. Welcome to CashVibe!',
+          },
+          200,
+          request
         );
       }
 
@@ -6352,9 +6538,9 @@ export default {
       }
 
       // ----------------------------------------------------------------------
-      // 9. WALLET WITHDRAWAL ENDPOINT (ENFORCES >= 2 ELIGIBLE REFERRALS + DEVICE GATE)
+      // 9. WALLET WITHDRAWAL ENDPOINT (ENFORCES 80% TASK-EARNED + >= 2 REFERRALS + T&C + DEVICE GATE)
       // ----------------------------------------------------------------------
-      if (path === '/api/v1/wallet/withdraw' && method === 'POST') {
+      if ((path === '/api/v1/wallet/withdraw' || path === '/api/v1/withdraw') && method === 'POST') {
         const user = await resolveD1MiniAppUser(request, env, d1);
         if (!user) {
           return jsonResponse({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Unauthorized session.' } }, 401, request);
@@ -6384,7 +6570,31 @@ export default {
         const minWithdrawalPaise = Number(config.minWithdrawalPaise ?? 10000);
         const feePaise = Number(config.withdrawalFeePaise ?? 0);
 
-        const withdrawalEligibility = await getD1WithdrawalEligibility(d1, user.id, config);
+        // Load wallet once and reuse it inside getD1WithdrawalEligibility (saves a D1 read)
+        const wallet = await ensureAndReconcileD1UserWallet(d1, user.id);
+        const withdrawalEligibility = await getD1WithdrawalEligibility(d1, user.id, config, { wallet });
+
+        if (!withdrawalEligibility.isEligibleByTaskRatio) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'INSUFFICIENT_TASK_EARNING_RATIO',
+                message: withdrawalEligibility.taskRuleMessage,
+                minTaskPercentRequired: withdrawalEligibility.minTaskPercentRequired,
+                taskEarningPercent: withdrawalEligibility.taskEarningPercent,
+                approvedTaskCount: withdrawalEligibility.approvedTaskCount,
+                taskEarnedPaise: withdrawalEligibility.taskEarnedPaise,
+                totalEarnedPaise: withdrawalEligibility.totalEarnedPaise,
+                additionalTaskPaiseNeeded: withdrawalEligibility.additionalTaskPaiseNeeded,
+              },
+              withdrawalEligibility,
+            },
+            400,
+            request
+          );
+        }
+
         if (!withdrawalEligibility.isEligibleByReferrals) {
           return jsonResponse(
             {
@@ -6436,7 +6646,6 @@ export default {
           );
         }
 
-        const wallet = await ensureAndReconcileD1UserWallet(d1, user.id);
         if (Number(wallet?.available_paise || 0) < requestedAmountPaise) {
           return jsonResponse(
             {

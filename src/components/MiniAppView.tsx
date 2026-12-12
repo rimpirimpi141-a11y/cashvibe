@@ -29,6 +29,7 @@ import {
   Video,
   Image as ImageIcon,
   ChevronLeft,
+  Target,
 } from 'lucide-react';
 import {
   CASHVIBE_IMAGES,
@@ -44,6 +45,7 @@ import {
   getMiniAppSessionToken,
   getClientDeviceFingerprintPayload,
 } from '../utils/api';
+import { TermsConditionsGate } from './TermsConditionsGate';
 
 export type MiniAppTab = 'home' | 'tasks' | 'refer' | 'wallet' | 'profile';
 export type HistoryTabKey =
@@ -97,6 +99,9 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
   const [submittingTask, setSubmittingTask] = useState(false);
   const [verifyingDeviceLoading, setVerifyingDeviceLoading] = useState(false);
   const [verifyingChannelsLoading, setVerifyingChannelsLoading] = useState(false);
+  const [acceptingTerms, setAcceptingTerms] = useState(false);
+  const [termsError, setTermsError] = useState<string | null>(null);
+  const [localAcceptedTermsVersion, setLocalAcceptedTermsVersion] = useState<string | null>(null);
 
   // Spin Wheel State
   const [spinModalOpen, setSpinModalOpen] = useState(false);
@@ -187,12 +192,13 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
   const updatesChannelUrl =
     rawUpdatesUrl && !/cashvibeupdates/i.test(String(rawUpdatesUrl)) ? String(rawUpdatesUrl) : '';
 
+  const we = appState?.withdrawalEligibility || {};
   const minReferralsRequiredForWithdrawal = Math.max(
     2,
-    Number(appState?.withdrawalEligibility?.minReferralsRequired ?? config?.minReferralsForWithdrawal ?? 2)
+    Number(we.minReferralsRequired ?? config?.minReferralsForWithdrawal ?? 2)
   );
   const qualifiedReferralsCount = Number(
-    appState?.withdrawalEligibility?.qualifiedReferralsCount ??
+    we.qualifiedReferralsCount ??
       (referrals || []).filter((r: any) => r.funnel_status === 'REWARD_SETTLED').length
   );
   const remainingReferralsForWithdrawal = Math.max(
@@ -201,9 +207,85 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
   );
   const isWithdrawalReferralEligible = qualifiedReferralsCount >= minReferralsRequiredForWithdrawal;
 
+  const minTaskPercentRequired = Math.max(80, Number(we.minTaskPercentRequired ?? 80));
+  const approvedTaskCount = Number(we.approvedTaskCount ?? 0);
+  const taskEarnedPaise = Number(we.taskEarnedPaise ?? 0);
+  const totalEarnedPaise = Math.max(
+    taskEarnedPaise,
+    Number(we.totalEarnedPaise ?? wallet?.lifetime_earned_paise ?? 0)
+  );
+  const nonTaskEarnedPaise = Math.max(
+    0,
+    Number(we.nonTaskEarnedPaise ?? totalEarnedPaise - taskEarnedPaise)
+  );
+  const taskEarningPercent = Number(
+    we.taskEarningPercent ??
+      (totalEarnedPaise > 0 ? Number(((taskEarnedPaise * 100) / totalEarnedPaise).toFixed(1)) : 0)
+  );
+  const bonusEarningPercent = Number(
+    we.bonusEarningPercent ??
+      (totalEarnedPaise > 0 ? Math.max(0, Number((100 - taskEarningPercent).toFixed(1))) : 0)
+  );
+  const additionalTaskPaiseNeeded = Number(
+    we.additionalTaskPaiseNeeded ?? Math.max(0, 4 * nonTaskEarnedPaise - taskEarnedPaise)
+  );
+  const isWithdrawalTaskRatioEligible = Boolean(
+    we.isEligibleByTaskRatio ??
+      (approvedTaskCount >= 1 &&
+        totalEarnedPaise > 0 &&
+        taskEarnedPaise * 100 >= totalEarnedPaise * minTaskPercentRequired)
+  );
+  const taskRuleMessage = String(
+    we.taskRuleMessage ||
+      (isWithdrawalTaskRatioEligible
+        ? `${minTaskPercentRequired}% Task-Earning Rule met.`
+        : `At least ${minTaskPercentRequired}% of your total earnings must come from approved tasks to unlock withdrawals.`)
+  );
+  const canSubmitWithdrawal = isWithdrawalTaskRatioEligible && isWithdrawalReferralEligible;
+
+  const requiredTermsVersion = String(appState?.termsStatus?.version || '2026-04-v1');
+  const isTermsAccepted =
+    Boolean(appState?.termsStatus?.accepted) ||
+    (Number(user?.terms_accepted || 0) === 1 &&
+      String(user?.terms_version || '') === requiredTermsVersion) ||
+    localAcceptedTermsVersion === requiredTermsVersion;
+
+  const handleAcceptTerms = async () => {
+    setAcceptingTerms(true);
+    setTermsError(null);
+    try {
+      const res = await apiFetch('/api/v1/auth/accept-terms', {
+        method: 'POST',
+        headers: apiHeaders,
+        body: JSON.stringify({
+          accepted: true,
+          version: requiredTermsVersion,
+        }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setLocalAcceptedTermsVersion(requiredTermsVersion);
+        showToast(data.message || 'Terms & Conditions accepted!', 'success');
+        await onRefresh();
+      } else {
+        setTermsError(data.error?.message || 'Could not save Terms & Conditions acceptance.');
+      }
+    } catch {
+      setTermsError('Network error while saving acceptance. Please try again.');
+    } finally {
+      setAcceptingTerms(false);
+    }
+  };
+
   const handleActionApiError = async (data: any, fallbackMessage: string) => {
     showToast(data?.error?.message || fallbackMessage, 'error');
-    if (data?.error?.code === 'FORCE_JOIN_REQUIRED') {
+    if (
+      data?.error?.code === 'FORCE_JOIN_REQUIRED' ||
+      data?.error?.code === 'TERMS_ACCEPTANCE_REQUIRED'
+    ) {
+      if (data?.error?.code === 'TERMS_ACCEPTANCE_REQUIRED') {
+        setLocalAcceptedTermsVersion(null);
+      }
       setSelectedTask(null);
       setSpinModalOpen(false);
       setScratchModalOpen(false);
@@ -596,6 +678,14 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
 
   const handleRequestWithdrawal = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isWithdrawalTaskRatioEligible) {
+      showToast(taskRuleMessage, 'error');
+      return;
+    }
+    if (!isWithdrawalReferralEligible) {
+      showToast('You need at least 2 successful referrals to withdraw your money.', 'error');
+      return;
+    }
     const amountPaise = Math.round(Number(withdrawRupeesInput) * 100);
     const res = await apiFetch('/api/v1/wallet/withdraw', {
       method: 'POST',
@@ -1067,6 +1157,21 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
           </div>
         )}
       </div>
+    );
+  }
+
+  // ============================================================================
+  // STRICT MANDATORY TERMS & CONDITIONS GATE (AFTER SESSION & DEVICE VERIFICATION)
+  // ============================================================================
+  if (!isTermsAccepted) {
+    return (
+      <TermsConditionsGate
+        userFirstName={user?.first_name}
+        termsVersion={requiredTermsVersion}
+        submitting={acceptingTerms}
+        errorMessage={termsError}
+        onAccept={handleAcceptTerms}
+      />
     );
   }
 
@@ -1615,6 +1720,129 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* 80% Task-Earned Withdrawal Rule Progress Breakdown Card */}
+          <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3.5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <div
+                  className={`w-9 h-9 rounded-xl shrink-0 flex items-center justify-center ${
+                    isWithdrawalTaskRatioEligible
+                      ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                      : 'bg-violet-500/12 text-violet-600 dark:text-violet-400'
+                  }`}
+                >
+                  <Target className="w-4.5 h-4.5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                    {minTaskPercentRequired}% Task-Earning Withdrawal Rule
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-snug mt-0.5">
+                    {taskRuleMessage}
+                  </p>
+                </div>
+              </div>
+              <div className="shrink-0 text-right">
+                <div
+                  className={`font-mono font-extrabold text-base tabular-nums ${
+                    isWithdrawalTaskRatioEligible
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-violet-600 dark:text-violet-400'
+                  }`}
+                >
+                  {taskEarningPercent.toFixed(1)}%
+                </div>
+                <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                  of {minTaskPercentRequired}% goal
+                </div>
+              </div>
+            </div>
+
+            {/* Dual-Segment Progress Bar with 80% Threshold Marker */}
+            <div className="space-y-1.5">
+              <div className="relative h-3 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex">
+                <div
+                  style={{ width: `${Math.min(100, Math.max(0, taskEarningPercent))}%` }}
+                  className="h-full bg-emerald-500 transition-all duration-500"
+                />
+                <div
+                  style={{ width: `${Math.min(100 - Math.min(100, Math.max(0, taskEarningPercent)), Math.max(0, bonusEarningPercent))}%` }}
+                  className="h-full bg-amber-400/90 dark:bg-amber-500/80 transition-all duration-500"
+                />
+                {/* 80% Target Marker */}
+                <div
+                  style={{ left: `${minTaskPercentRequired}%` }}
+                  className="absolute top-0 bottom-0 w-0.5 bg-slate-900/80 dark:bg-white/90"
+                  title={`${minTaskPercentRequired}% required task-earning threshold`}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                <span>0%</span>
+                <span className="font-semibold text-slate-700 dark:text-slate-300">
+                  {minTaskPercentRequired}% Task Goal
+                </span>
+                <span>100%</span>
+              </div>
+            </div>
+
+            {/* Breakdown Metrics */}
+            <div className="grid grid-cols-2 gap-2.5">
+              <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200/70 dark:border-emerald-900/60">
+                <div className="text-[11px] font-medium text-emerald-800 dark:text-emerald-300">
+                  Approved Task Earnings
+                </div>
+                <div className="mt-0.5 font-mono font-bold text-sm text-emerald-950 dark:text-white tabular-nums">
+                  {formatPaise(taskEarnedPaise)}{' '}
+                  <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                    ({taskEarningPercent.toFixed(1)}%)
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[11px] text-emerald-700/80 dark:text-emerald-300/80 font-mono tabular-nums">
+                  {approvedTaskCount} approved {approvedTaskCount === 1 ? 'task' : 'tasks'}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200/70 dark:border-amber-900/60">
+                <div className="text-[11px] font-medium text-amber-900 dark:text-amber-300">
+                  Bonus, Spin &amp; Referrals
+                </div>
+                <div className="mt-0.5 font-mono font-bold text-sm text-amber-950 dark:text-white tabular-nums">
+                  {formatPaise(nonTaskEarnedPaise)}{' '}
+                  <span className="text-xs font-semibold text-amber-700 dark:text-amber-400">
+                    ({bonusEarningPercent.toFixed(1)}%)
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[11px] text-amber-800/80 dark:text-amber-300/80">
+                  Promotional perks
+                </div>
+              </div>
+            </div>
+
+            {!isWithdrawalTaskRatioEligible && (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+                <div className="text-xs text-slate-700 dark:text-slate-300">
+                  {additionalTaskPaiseNeeded > 0 ? (
+                    <>
+                      Additional task earnings needed:{' '}
+                      <strong className="font-mono tabular-nums text-violet-700 dark:text-violet-300">
+                        +{formatPaise(additionalTaskPaiseNeeded)}
+                      </strong>
+                    </>
+                  ) : (
+                    <span>Complete at least 1 approved task to unlock withdrawals.</span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSelectTab('tasks')}
+                  className="px-4 py-2 min-h-[40px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shrink-0 self-start sm:self-center cursor-pointer transition-colors"
+                >
+                  Complete Tasks Now
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Withdrawal Eligibility Banner (Minimum 2 Successful Referrals Rule) */}
@@ -2663,7 +2891,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
          ==================================================================== */}
       {withdrawModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl">
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between">
               <h3 className="font-display font-bold text-lg text-slate-900 dark:text-white">
                 Withdraw to UPI or Bank
@@ -2677,6 +2905,71 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
             </div>
 
             <form onSubmit={handleRequestWithdrawal} className="space-y-3.5">
+              {/* 80% Task-Earning Rule Breakdown Inside Withdrawal Modal */}
+              <div
+                className={`p-3.5 rounded-2xl border text-xs space-y-2.5 ${
+                  isWithdrawalTaskRatioEligible
+                    ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800 text-emerald-950 dark:text-emerald-100'
+                    : 'bg-rose-50 dark:bg-rose-950/35 border-rose-300 dark:border-rose-800 text-rose-950 dark:text-rose-100'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold">
+                    {isWithdrawalTaskRatioEligible
+                      ? `✅ ${minTaskPercentRequired}% Task-Earning Rule Satisfied`
+                      : `${minTaskPercentRequired}% Task-Earning Rule Required`}
+                  </span>
+                  <span className="font-mono font-extrabold tabular-nums">
+                    {taskEarningPercent.toFixed(1)}% / {minTaskPercentRequired}%
+                  </span>
+                </div>
+
+                {/* Progress Bar */}
+                <div className="relative h-2.5 w-full rounded-full bg-black/10 dark:bg-white/10 overflow-hidden flex">
+                  <div
+                    style={{ width: `${Math.min(100, Math.max(0, taskEarningPercent))}%` }}
+                    className="h-full bg-emerald-500"
+                  />
+                  <div
+                    style={{ width: `${Math.min(100 - Math.min(100, Math.max(0, taskEarningPercent)), Math.max(0, bonusEarningPercent))}%` }}
+                    className="h-full bg-amber-400"
+                  />
+                  <div
+                    style={{ left: `${minTaskPercentRequired}%` }}
+                    className="absolute top-0 bottom-0 w-0.5 bg-slate-900 dark:bg-white"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 font-mono text-[11px] tabular-nums">
+                  <div>
+                    Tasks: <strong>{formatPaise(taskEarnedPaise)}</strong> ({taskEarningPercent.toFixed(1)}%)
+                  </div>
+                  <div className="text-right">
+                    Bonus/Ref: <strong>{formatPaise(nonTaskEarnedPaise)}</strong> ({bonusEarningPercent.toFixed(1)}%)
+                  </div>
+                </div>
+
+                {!isWithdrawalTaskRatioEligible && (
+                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-rose-200/80 dark:border-rose-800/70">
+                    <span className="text-[11px] leading-snug">
+                      {additionalTaskPaiseNeeded > 0
+                        ? `Earn ${formatPaise(additionalTaskPaiseNeeded)} more from approved tasks to unlock.`
+                        : 'Complete at least 1 approved task first.'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWithdrawModalOpen(false);
+                        onSelectTab('tasks');
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white font-bold text-[11px] shrink-0 cursor-pointer"
+                    >
+                      Go to Tasks
+                    </button>
+                  </div>
+                )}
+              </div>
+
               {/* Minimum 2 Successful Referrals Rule Notice Inside Withdrawal Modal */}
               <div
                 className={`p-3 rounded-2xl border text-xs space-y-1 ${
@@ -2690,7 +2983,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
                     ? '✅ Referral Requirement Satisfied'
                     : 'You need at least 2 successful referrals to withdraw your money.'}
                 </div>
-                <div className="font-mono text-[11px]">
+                <div className="font-mono text-[11px] tabular-nums">
                   Current Successful Referrals: <strong>{qualifiedReferralsCount}</strong> /{' '}
                   <strong>{minReferralsRequiredForWithdrawal}</strong> · Remaining Required:{' '}
                   <strong>{remainingReferralsForWithdrawal}</strong>
@@ -2778,9 +3071,18 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
 
               <button
                 type="submit"
-                className="w-full py-3 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 text-white font-bold text-xs sm:text-sm shadow-lg cursor-pointer"
+                disabled={!canSubmitWithdrawal}
+                className={`w-full h-12 rounded-2xl font-bold text-xs sm:text-sm transition-all ${
+                  canSubmitWithdrawal
+                    ? 'bg-gradient-to-r from-emerald-500 to-teal-600 text-white shadow-lg cursor-pointer'
+                    : 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                }`}
               >
-                Submit Withdrawal Request
+                {!isWithdrawalTaskRatioEligible
+                  ? `Locked · Reach ${minTaskPercentRequired}% Task Earnings First`
+                  : !isWithdrawalReferralEligible
+                  ? `Locked · Need ${remainingReferralsForWithdrawal} More Referral${remainingReferralsForWithdrawal === 1 ? '' : 's'}`
+                  : 'Submit Withdrawal Request'}
               </button>
             </form>
           </div>

@@ -236,6 +236,9 @@ CREATE TABLE users (
     channel_verified INTEGER NOT NULL DEFAULT 0,
     channel_verified_at TEXT,
     onboarding_completed INTEGER NOT NULL DEFAULT 0,
+    terms_accepted INTEGER NOT NULL DEFAULT 0,
+    terms_version TEXT,
+    terms_accepted_at TEXT,
     created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000),
     last_active_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000),
     updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)

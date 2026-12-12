@@ -32,7 +32,11 @@ import {
   generateQrCodeSvgDataUrl,
   verifyTelegramWebAppInitData,
   createMiniAppSessionToken,
-  verifyMiniAppSessionToken
+  verifyMiniAppSessionToken,
+  CURRENT_TERMS_VERSION,
+  MIN_TASK_EARNING_WITHDRAWAL_PERCENT,
+  isUserTermsAccepted,
+  computeTaskEarningWithdrawalRule
 } from './edge-core.js';
 
 export {
@@ -60,7 +64,11 @@ export {
   generateQrCodeSvgDataUrl,
   verifyTelegramWebAppInitData,
   createMiniAppSessionToken,
-  verifyMiniAppSessionToken
+  verifyMiniAppSessionToken,
+  CURRENT_TERMS_VERSION,
+  MIN_TASK_EARNING_WITHDRAWAL_PERCENT,
+  isUserTermsAccepted,
+  computeTaskEarningWithdrawalRule
 };
 
 const __filename = fileURLToPath(import.meta.url);
@@ -336,6 +344,22 @@ export function getDb() {
   db.prepare(
     `UPDATE achievements SET is_active = 0 WHERE id = 'ach_refer_5' OR code = 'SQUAD_LEADER' OR milestone_type = 'REFERRALS_QUALIFIED'`
   ).run();
+
+  // Safely add Terms & Conditions tracking columns on existing SQLite users table
+  try {
+    const userCols = new Set(db.prepare(`PRAGMA table_info("users")`).all().map((c) => c.name));
+    if (!userCols.has('terms_accepted')) {
+      db.exec(`ALTER TABLE users ADD COLUMN terms_accepted INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!userCols.has('terms_version')) {
+      db.exec(`ALTER TABLE users ADD COLUMN terms_version TEXT`);
+    }
+    if (!userCols.has('terms_accepted_at')) {
+      db.exec(`ALTER TABLE users ADD COLUMN terms_accepted_at TEXT`);
+    }
+  } catch {
+    // Ignore if already present
+  }
 
   dbInstance = db;
   return dbInstance;
